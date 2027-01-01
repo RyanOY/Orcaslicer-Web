@@ -152,6 +152,10 @@ async function pollPlateAms() {
 const STEPS = ["models", "plate", "slice", "preview", "print", "spool", "config"];
 
 function go(step) {
+  if (state.view === "preview" && step !== "preview") {
+    $("#pvframe").src = "about:blank";
+    previewMode = null;
+  }
   state.view = step;
   STEPS.forEach(s => {
     document.querySelector(`#view-${s}`)?.classList.toggle("on", s === step);
@@ -199,8 +203,8 @@ async function loadModels() {
   $("#models-path").textContent = r.dir || "";
   $("#model-dir").textContent = (r.dir || "") + (r.extra_dirs?.length ? "  +" + r.extra_dirs.join(" ") : "");
   renderModels();
-  // 缩略图要轮廓：没有缓存的补一次；3MF 可能含多个部件，全部补一次拿 parts。
-  const missing = state.models.filter(m => !m.hull || /\.3mf$/i.test(m.file));
+  // 3MF 优先用文件内盘图，只有用户选择自由摆盘时才加载完整网格。
+  const missing = state.models.filter(m => !m.hull && !/\.3mf$/i.test(m.file));
   for (const m of missing.slice(0, 24)) {
     try {
       const info = await api(`/models/${encodeURIComponent(m.file)}/info`);
@@ -211,7 +215,7 @@ async function loadModels() {
 }
 
 function drawSilhouette(cv, m) {
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = Math.min(window.devicePixelRatio || 1,1.5);
   const r = cv.getBoundingClientRect();
   cv.width = Math.max(1, Math.round((r.width || 180) * dpr));
   cv.height = Math.max(1, Math.round((r.height || 74) * dpr));
@@ -270,7 +274,9 @@ function renderModels() {
       catch (err) { toast(err.message, true); }
     };
     if (isProject3mf) {
-      const pj = el("button", "ghost proj-btn", "叠色");
+      add.className = "ghost";
+      add.textContent = "摆盘";
+      const pj = el("button", "primary proj-btn", "项目打印");
       pj.title = "读取已涂色/混合色 3MF 的颜色并做叠色匹配（不改涂色）";
       pj.onclick = (e) => { e.stopPropagation(); openProjectEditor(m.file); };
       acts.append(pj, add, del);
@@ -278,9 +284,16 @@ function renderModels() {
       acts.append(add, del);
     }
     card.append(nm, cv, meta, acts);
-    card.onclick = () => addToPlate(m.file);
+    card.onclick = () => isProject3mf ? openProjectEditor(m.file) : addToPlate(m.file);
     box.append(card);
-    drawSilhouette(cv, m);
+    if (isProject3mf) {
+      const image = el("img","project-thumb");
+      image.loading = "lazy";
+      image.alt = "3MF";
+      image.onerror = () => { image.replaceWith(cv); drawSilhouette(cv,m); };
+      image.src = `/models/${encodeURIComponent(m.file)}/thumbnail/1?v=${m.mtime}`;
+      cv.replaceWith(image);
+    } else drawSilhouette(cv, m);
 
     // 多部件 3MF：列出每个部件，可单独加入摆盘
     if (parts) {
@@ -358,6 +371,11 @@ async function addToPlate(file, part) {
     // 86 部件模型一次全加，3D 摆盘会向服务端请求 86 份整模型网格，
     // 既慢又占内存；大模型请在卡片下方逐部件点「＋」添加。
     if (parts.length > 24) {
+      const model = state.models.find(m=>m.file === file);
+      if (model) {
+        Object.assign(model,info);
+        renderModels();
+      }
       toast(`${file} 有 ${parts.length} 个部件；一次全加会加载过多网格。请用下方每个部件右侧的「＋」逐个添加`, true);
       return;
     }
@@ -2044,10 +2062,29 @@ async function rebuildPreview() {
   }
 }
 
+let previewRequest = 0;
+let previewMode = null;
+function showJobPreview(job, layer = "") {
+  const lite = previewMode ?? (matchMedia("(max-width:780px)").matches ||
+    /Android/i.test(navigator.userAgent) || job.summary?.preview?.bin_bytes > 24*1024*1024);
+  $("#pv-mode").textContent = lite ? "切到 3D" : "逐层模式";
+  $("#pv-mode").onclick = () => {
+    previewMode = !lite;
+    showJobPreview(job, $("#pvframe").contentDocument?.documentElement.dataset.layer ?? layer);
+  };
+  $("#pvframe").src = `/viewer/${lite ? "layers.html" : ""}?job=${job.id}&layer=${layer}&t=${Date.now()}`;
+}
+
 async function renderPreview(skipJobList) {
+  const request = ++previewRequest;
+  if (!skipJobList) {
+    $("#pv-mode").hidden = true;
+    $("#btn-topprint").disabled = true;
+  }
   clearTimeout(previewTimer);
   previewTimer = 0;
   if (!skipJobList) await loadRecentJobs();
+  if (state.view !== "preview" || request !== previewRequest) return;
   if (!state.job?.id) {
     const sel = $("#pv-jobs");
     if (sel.value) {
@@ -2063,9 +2100,25 @@ async function renderPreview(skipJobList) {
   $("#pv-job").textContent = id;
   // 预览状态可能在切片完成后再由后台补充，必须每次取最新 job，避免停在旧的
   // preview_status=off/pending 上。
-  try { state.job = await api(`/jobs/${id}`); } catch { /* ignore */ }
+  try {
+    const job = await api(`/jobs/${id}`);
+    if (state.view !== "preview" || request !== previewRequest || state.job?.id !== id) return;
+    state.job = job;
+  } catch (err) {
+    if (request !== previewRequest || state.view !== "preview") return;
+    $("#btn-topprint").disabled = true;
+    $("#pv-sum").textContent = err.message;
+    $("#pvframe").src = "about:blank";
+    return;
+  }
   const s = state.job.summary || {};
+  const sendButton = $("#btn-topprint");
+  const disabled = state.job.status !== "done";
+  if (sendButton.disabled !== disabled) sendButton.disabled = disabled;
+  const project = state.job.overrides?.__project;
   $("#pv-sum").textContent = [
+    project?.plate ? `盘 ${project.plate}` : "",
+    s.rearranged ? "已请求重排，请核对位置和数量" : "",
     s.layers ? `${s.layers} 层` : "",
     s.sliced_time ? fmtTime(s.sliced_time) : "",
     s.gcode_bytes ? fmtBytes(s.gcode_bytes) : "",
@@ -2080,7 +2133,7 @@ async function renderPreview(skipJobList) {
     buildBtn.textContent = state.job.preview_status === "pending" ? "预览生成中…" : "生成预览";
   }
   if (!ready) {
-    frame.src = "about:blank";
+    if (frame.getAttribute("src") !== "about:blank") frame.src = "about:blank";
     if (state.job.preview_status === "pending") {
       $("#pv-sum").textContent += " · 预览生成中…";
     } else if (s.preview_error) {
@@ -2090,7 +2143,8 @@ async function renderPreview(skipJobList) {
     }
   } else {
     // 加时间戳：重建预览/重新切片后不要让旧的 viewer 文档/预览索引命中缓存
-    frame.src = `/viewer/?job=${id}&t=${Date.now()}`;
+    $("#pv-mode").hidden = false;
+    showJobPreview(state.job);
   }
   // 切片完成与逐层预览的生成是两步：背景预览还在解析时先自动轮询，
   // 否则“预览生成中…”会一直停住，用户只能手动刷新。
@@ -2109,7 +2163,8 @@ async function renderPreview(skipJobList) {
     openBtn._bound = true;
     openBtn.addEventListener("click", () => {
       const j = (state.job && state.job.id) || state.jobId;
-      if (j) window.open(`/viewer/?job=${j}&t=${Date.now()}`, "_blank");
+      const layer = $("#pvframe").contentDocument?.documentElement.dataset.layer ?? "";
+      if (j) window.open(`/viewer/?job=${j}&layer=${layer}&t=${Date.now()}`, "_blank");
     });
   }
   const g = $("#pv-gcode");
@@ -2311,19 +2366,159 @@ function projectEffectErrors(effect) {
   }
   return errs;
 }
+function amsIdentity() {
+  return Object.fromEntries(projectAmsAvailable().map(s => [s.index, {
+    material:s.material || "", color:s.color || "", info:s.info || "", sub:s.sub || ""
+  }]));
+}
+
+function projectLayout() {
+  const {file, meta, plate} = projectState;
+  const objects = meta.plates.find(p => p.id === plate)?.objects || [];
+  const img = $("#project-image");
+  img.hidden = true;
+  img.onload = () => { img.hidden = false; };
+  img.onerror = () => { $("#project-plate-hint").textContent = "原文件未附盘图"; };
+  img.src = `/models/${encodeURIComponent(file)}/thumbnail/${plate}?v=${meta.revision}`;
+  $("#project-plate-hint").textContent = `原盘 ${plate} · H3C 0.4 mm`;
+  $("#project-objects").textContent = objects.slice(0,5).map(o=>o.name).join(" · ")
+    + (objects.length > 5 ? ` 等 ${objects.length} 个对象` : "");
+  const hints = {
+    auto: "先使用切片器默认布局。找不到可打印对象时，只对当前盘重排重试一次。",
+    preserve: "保持文件坐标，越界时停止切片。",
+    rearrange: "图为原盘，重排后请核对位置和数量。"
+  };
+  $("#project-layout-note").textContent = hints[$("#project-arrange").value];
+}
+
+function projectControls() {
+  const {process, defaults, controls} = projectState.meta;
+  const useFile = $("#project-source").value === "file";
+  const source = useFile ? process.values : {};
+  const box = $("#project-controls");
+  box.replaceChildren();
+  $("#project-import").textContent = (useFile
+    ? `${process.name || "原文件"} · 导入 ${Object.keys(source).length} 项。` +
+      (process.skipped.length ? "超范围或不支持，沿用本机值：" + process.skipped.join("、") + "。" : "")
+    : "使用本机预设。") + "机型和温度由 H3C 与 AMS 决定。对象独立设置可能覆盖全局值。";
+  for (const [key,[title,min,max,integer]] of Object.entries(controls)) {
+    const label = el("label", null, title + (key in source ? " · 文件" : " · 本机"));
+    const toggle = key === "enable_support";
+    const input = el(toggle ? "select" : "input");
+    if (toggle) input.append(new Option("关闭","0"),new Option("开启","1"));
+    else Object.assign(input,{type:"number", min, max, step:integer ? "1" : "any",
+      required:true, inputMode:integer ? "numeric" : "decimal"});
+    input.value = String(source[key] ?? defaults[key]).replace("%","");
+    input.dataset.key = key;
+    input.dataset.original = input.value;
+    label.append(input);
+    box.append(label);
+  }
+}
+
+// Search two compatible physical colours in 5% steps. A suggestion is opt-in.
+function nearestMix(f, first) {
+  const target = projectHexRgb(f.color);
+  const distance = color => projectHexRgb(color).reduce((sum,v,i)=>sum+(target[i]-v)**2,0);
+  let best = null, score = distance(first.color);
+  for (const other of projectAmsAvailable()) {
+    if (first.index === other.index || !other.color || first.material !== other.material) continue;
+    for (let i=1;i<20;i++) {
+      const color = projectBlend([first.color,other.color],[i,20-i]);
+      const d = distance(color);
+      if (d < score) {
+        best = {second:other.index,ratio:i/20,gradient:false,end:.9};
+        score = d;
+      }
+    }
+  }
+  return best;
+}
+
+function regionControls(card,f,first) {
+  const {regions,meta,plan} = projectState;
+  if (!first || meta.mixed_count) return;
+  const suggestion = first.color && nearestMix(f,first);
+  const single = projectEffectSupported(meta);
+  if (single && projectUsedExtruder(meta) !== f.index) return;
+  if (suggestion) {
+    const b = el("button",null,`近似原色 · 加入 AMS ${suggestion.second} × ${Math.round(100-suggestion.ratio*100)}%`);
+    b.onclick = () => {
+      if (single) plan.effect = {...projectEffectBlank(),mode:"mix",extra:[suggestion.second],
+        ratios:[suggestion.ratio,1-suggestion.ratio]};
+      else regions[f.index] = suggestion;
+      projectSave();
+      renderProjectBody();
+      projectUpdateLegend();
+    };
+    card.append(b);
+  }
+  if (single) return;
+  const others = projectAmsAvailable().filter(s => s.index !== first.index && first.material === s.material);
+  if (!others.length) return;
+  const r = regions[f.index];
+  const row = el("div","proj-row");
+  const mode = el("select");
+  mode.setAttribute("aria-label","区域配色");
+  mode.append(new Option("实色","solid"),new Option("混色","mix"),new Option("高度渐变","gradient"));
+  mode.value = !r ? "solid" : r.gradient ? "gradient" : "mix";
+  mode.onchange = () => {
+    if (mode.value === "solid") delete regions[f.index];
+    else regions[f.index] = {second:r?.second ?? others[0].index,
+      ratio:mode.value==="mix" ? .5 : .1,gradient:mode.value==="gradient",end:.9};
+    projectSave();
+    renderProjectBody();
+    projectUpdateLegend();
+  };
+  row.append(mode);
+  card.append(row);
+  if (!r) return;
+  const sel = el("select");
+  sel.setAttribute("aria-label","第二色");
+  for (const s of others) sel.append(new Option(`AMS ${s.index} · ${s.color}`,s.index));
+  sel.value = r.second;
+  sel.onchange = () => { r.second = Number(sel.value); projectSave(); renderProjectBody(); projectUpdateLegend(); };
+  row.append(sel);
+  const bar = el("div","proj-grad");
+  const blend = a => projectBlend([first.color,projectSlotByIndex(r.second)?.color],[a,1-a]);
+  function paint() {
+    bar.style.background = r.gradient ? `linear-gradient(to right,${blend(r.ratio)},${blend(r.end)})` : blend(r.ratio);
+  }
+  for (const key of r.gradient ? ["ratio","end"] : ["ratio"]) {
+    const line = el("div","proj-row");
+    const input = el("input");
+    Object.assign(input,{type:"range",min:1,max:99,value:Math.round(r[key]*100)});
+    const label = el("label");
+    input.oninput = () => {
+      r[key] = Number(input.value)/100;
+      label.textContent = (r.gradient ? key==="end" ? "顶部" : "底部" : "") + ` AMS ${first.index} 占 ${input.value}%`;
+      paint();
+    };
+    input.onchange = projectSave;
+    input.oninput();
+    line.append(label,input);
+    card.append(line);
+  }
+  card.append(bar);
+}
+
 function projectAutoBases(meta) {
   const slots = projectAmsAvailable();
   const used = new Set();
   const out = [];
-  for (const f of projectBaseFilaments(meta)) {
-    let pool = slots.filter(s => !used.has(Number(s.index)));
-    const same = pool.filter(s => projectMatLike(projectNormMat(f.type), projectNormMat(s.material)));
-    if (same.length) pool = same;
+  // Reserve exact matches before assigning an approximate colour to a scarce slot.
+  const bases = projectBaseFilaments(meta);
+  const exact = f => slots.some(s => s.color && s.color.toUpperCase() === f.color.toUpperCase()
+    && projectNormMat(s.material) === projectNormMat(f.type));
+  for (const f of [...bases].sort((a,b)=>Number(exact(b))-Number(exact(a)))) {
+    const same = slots.filter(s => !f.type || projectNormMat(f.type) === projectNormMat(s.material));
+    const unused = same.filter(s => !used.has(Number(s.index)));
+    const pool = unused.length ? unused : same;
     let best = null, bestD = Infinity;
     const want = projectHexRgb(f.color);
     for (const s of pool) {
       const got = projectHexRgb(s.color);
-      const d = (want[0] - got[0]) ** 2 + (want[1] - got[1]) ** 2 + (want[2] - got[2]) ** 2;
+      const d = !s.color ? 1e6 : (want[0] - got[0]) ** 2 + (want[1] - got[1]) ** 2 + (want[2] - got[2]) ** 2;
       if (d < bestD) { bestD = d; best = s; }
     }
     if (best) {
@@ -2333,7 +2528,7 @@ function projectAutoBases(meta) {
       out.push({ index: f.index, ams: null });
     }
   }
-  return out;
+  return out.sort((a,b)=>a.index-b.index);
 }
 function projectPadMix(f) {
   const components = (f.components || []).slice(0, 3);
@@ -2388,7 +2583,9 @@ function projectSave() {
   try {
     const all = JSON.parse(localStorage.getItem(PROJECT_LS) || "{}");
     all[projectState.file] = {
-      v: 1,
+      revision: projectState.meta.revision,
+      ams: projectState.ams,
+      regions: projectState.regions,
       plate: projectState.plate,
       base: projectState.plan.base.map(b => ({ index: b.index, ams: b.ams })),
       mixes: projectState.plan.mixes.map(m => ({
@@ -2426,7 +2623,7 @@ function projectPlanForServer() {
     };
   });
   const e = projectState.plan.effect;
-  const plan = { base, mixes, plate: projectState.plate };
+  const plan = { base, mixes, regions:projectState.regions, plate: projectState.plate };
   if (e && e.mode && e.mode !== "none") {
     plan.effect = {
       mode: e.mode,
@@ -2507,6 +2704,9 @@ function projectMixErrors(mix) {
     if (!s) { missing = true; continue; }
     mats.add(projectNormMat(s.material));
   }
+  if (!missing && new Set(entries.map(e=>projectBaseSlot(e.c).index)).size !== count)
+    errs.push("组件不能使用同一个 AMS 槽");
+  if (!mix.gradient && entries.some(e=>!(e.r>0))) errs.push("混色比例必须大于 0");
   if (missing) errs.push("组件里有基础色未映射 AMS");
   if (mats.size > 1) errs.push("组件材料不一致（混合要求同材料）");
   return errs;
@@ -2527,8 +2727,10 @@ function projectUpdateLegend() {
     const chip = el("span", "proj-chip");
     const sw = el("i", "proj-swatch");
     sw.style.background = (s && s.color) || (f && f.color) || "#808080";
+    const recipe = projectState.regions[b.index];
     chip.append(sw, el("span", null,
-      `基础 ${b.index}${s ? " → AMS " + s.index : " → 未映射"}`));
+      `基础 ${b.index}${s ? " → AMS " + s.index : " → 未映射"}` +
+      (recipe ? " + " + recipe.second + (recipe.gradient ? " 渐变" : " 混色") : "")));
     box.append(chip);
   }
   const eff = projectState.plan.effect;
@@ -2933,9 +3135,7 @@ function renderProjectBody() {
   box.textContent = "";
   const meta = projectState.meta;
   const plan = projectState.plan;
-  if (projectEffectSupported(meta)) {
-    box.append(projectRenderEffect());
-  }
+
   const grid = el("div", "proj-grid");
 
   const baseCol = el("div", "proj-col");
@@ -2949,7 +3149,7 @@ function renderProjectBody() {
     sw.style.background = projectBaseColor(f.index);
     head.append(sw, el("span", "nm", `基础 ${f.index}`),
       el("span", "idx", `模型槽 #${f.index} · 原色 ${f.color || "?"}`));
-    if (projectUsedExtruder(meta) === Number(f.index)) {
+    if (projectEffectSupported(meta) && projectUsedExtruder(meta) === Number(f.index)) {
       head.append(el("span", "badge ok", "模型实际使用"));
     }
     const row = el("div", "proj-row");
@@ -2968,8 +3168,9 @@ function renderProjectBody() {
     const info = el("div", "hint",
       b.ams == null ? "还没映射 AMS；叠色组件引用它时会报错" :
         `来源 ${f.color} / ${f.type || "?"} → AMS ${b.ams} ${projectBaseColor(f.index)}` +
-        (mappedSlot && Number(mappedSlot.remain) === 0 ? " · ⚠ 剩余 0%" : ""));
+        (mappedSlot && mappedSlot.remain != null && Number(mappedSlot.remain) === 0 ? " · ⚠ 剩余 0%" : ""));
     sel.onchange = () => {
+      delete projectState.regions[f.index];
       b.ams = sel.value === "" ? null : Number(sel.value);
       // 基础色换了 AMS 槽后，颜色效果的额外色不能撞槽。
       projectEffectEnsure(projectState.plan.effect, meta);
@@ -2977,7 +3178,15 @@ function renderProjectBody() {
       renderProjectBody();
       projectUpdateLegend();
     };
+    const original = el("i","proj-swatch");
+    original.style.background = f.color;
+    head.append(original);
+    if (mappedSlot && plan.base.some(other=>other !== b && other.ams === b.ams)) {
+      info.textContent += " · 多个原色共用此槽";
+      info.style.color = "var(--warn)";
+    }
     card.append(head, row, info);
+    regionControls(card,f,mappedSlot);
     baseStack.append(card);
   }
   baseCol.append(baseStack);
@@ -3089,21 +3298,22 @@ function renderProjectBody() {
   grid.append(baseCol);
   // 单色颜色效果已经占用了整个“叠色”语义；源文件没有 preselected 叠色槽，
   // 不要再显示一个空的“叠色（0）”列。
-  if (!projectEffectSupported(meta) || projectMixedFilaments(meta).length) grid.append(mixCol);
+  if (projectMixedFilaments(meta).length) grid.append(mixCol);
   box.append(grid);
+  if (projectEffectSupported(meta)) box.append(projectRenderEffect());
 }
 
 function projectRenderPanel() {
   if (!projectState) return;
   const meta = projectState.meta;
   $("#project-panel").hidden = false;
-  $("#project-title").textContent = `叠色匹配 · ${projectState.file}`;
+  $("#project-title").textContent = `H3C · ${projectState.file}`;
   $("#project-sub").textContent =
     `${meta.base_count || 0} 基础色 + ${meta.mixed_count || 0} 叠色 · ` +
     `${(meta.paint_count || 0).toLocaleString()} 条涂色 · ${(meta.plates || []).length} 个盘` +
     (projectEffectSupported(meta) ? " · 单色未涂色：可加混色/渐变效果" : "");
   const warns = [];
-  if (!isH3cMachine()) warns.push("当前机器不是 H3C：请先到「摆盘」页选择 H3C 机器/工艺");
+
   if (state.prType && state.prType !== "bambu") warns.push("打印机类型不是拓竹，无法使用 AMS");
   if (!projectAmsAvailable().length) warns.push("读不到 AMS 槽位：请确认打印机在线并有耗材");
   if (meta.plates && meta.plates.length > 1) {
@@ -3122,41 +3332,49 @@ function projectRenderPanel() {
     projectState.plate = Number(plates[0].id);
   }
   psel.value = String(projectState.plate);
-  $("#project-plate-hint").textContent =
-    `机器 ${state.plate.machine || "未选"} · 工艺 ${state.plate.process || "未选"}`;
+  $("#project-arrange").value = "auto";
+  $("#project-source").value = "file";
+  projectLayout();
+  projectControls();
   renderProjectBody();
   projectUpdateLegend();
   projectSetMsg("");
 }
 
+let projectRequest = 0;
 async function openProjectEditor(file) {
+  const request = ++projectRequest;
   try {
     if (!state.profiles.machine || !state.profiles.machine.length) await loadProfiles();
     try { const p = await api("/printer"); state.prType = p.type || state.prType || "moonraker"; } catch { /* ignore */ }
-    await refreshAms();
-    toast("读取项目颜色…");
-    const meta = await api(`/models/${encodeURIComponent(file)}/project`);
+    toast("正在读取打印盘和 AMS…");
+    const [meta, live] = await Promise.all([api(`/models/${encodeURIComponent(file)}/project`),
+      api("/printer/live").catch(()=>null)]);
+    if (request !== projectRequest || state.view !== "models") return;
+    state.amsSlots = live?.ams?.slots || [];
     let stored = null;
     try {
       const all = JSON.parse(localStorage.getItem(PROJECT_LS) || "{}");
       stored = all[file] || null;
+      if (stored?.revision !== meta.revision || JSON.stringify(stored?.ams) !== JSON.stringify(amsIdentity())) stored = null;
     } catch { /* ignore */ }
     const plan = projectDefaultPlan(meta, stored);
     const plates = (meta.plates && meta.plates.length) ? meta.plates : [{ id: 1 }];
-    const plate = Number(stored && stored.plate) ||
-      (plates.some(p => Number(p.id) === 1) ? 1 : Number(plates[0].id) || 1);
-    projectState = { file, meta, plan, plate };
+    const plate = Number(stored?.plate) ||
+      Number(plates.find(p=>p.objects?.length)?.id ?? plates[0].id);
+    projectState = { file, meta, plan, plate, regions:stored?.regions || {}, ams:amsIdentity() };
     projectEffectEnsure(projectState.plan.effect, meta);
     projectRenderPanel();
     projectSave();
-    $("#project-panel").scrollIntoView({ behavior: "smooth", block: "start" });
+    $("#view-models").scrollTop = 0;
   } catch (e) {
-    toast("打开项目失败：" + e.message, true);
+    toast("打开项目失败：" + e.message + "。纯几何文件请点摆盘", true);
   }
 }
 
 function projectResetMixes() {
   if (!projectState) return;
+  projectState.regions = {};
   for (const f of projectMixedFilaments(projectState.meta)) {
     const cur = projectState.plan.mixes.find(m => Number(m.index) === Number(f.index));
     if (cur) Object.assign(cur, projectPadMix(f));
@@ -3170,8 +3388,16 @@ function projectResetMixes() {
   projectUpdateLegend();
 }
 
-function projectAutoMap() {
-  if (!projectState) return;
+async function projectAutoMap() {
+  const current = projectState;
+  if (!current) return;
+  const live = await api("/printer/live").catch(()=>null);
+  if (current !== projectState) return;
+  state.amsSlots = live?.ams?.slots || [];
+  $("#project-warn").textContent = projectAmsAvailable().length ? "" : "AMS 未连接，请检查打印机";
+  current.ams = amsIdentity();
+  current.regions = {};
+  current.plan.effect = projectEffectBlank();
   projectState.plan.base = projectAutoBases(projectState.meta);
   projectEffectEnsure(projectState.plan.effect, projectState.meta);
   projectSave();
@@ -3182,7 +3408,7 @@ function projectAutoMap() {
 function projectValidateAll() {
   const errs = [];
   if (!projectState) return ["没有打开项目"];
-  if (!isH3cMachine()) errs.push("当前机器不是 H3C；请先到摆盘页选择 H3C 机器/工艺");
+
   if (state.prType && state.prType !== "bambu") errs.push("当前打印机类型不是拓竹");
   if (!projectAmsAvailable().length) errs.push("读不到 AMS 槽位");
   for (const b of projectState.plan.base) {
@@ -3208,19 +3434,29 @@ async function projectSlice() {
     toast("先处理颜色问题", true);
     return;
   }
-  if (!state.plate.machine || !state.plate.process) {
-    projectSetMsg("请先到摆盘页选择 H3C 机器和工艺", true);
+  const edits = {};
+  for (const input of document.querySelectorAll("#project-controls [data-key]")) {
+    if (!input.reportValidity()) return;
+    if (input.value !== input.dataset.original) edits[input.dataset.key] = input.value;
+  }
+  if (JSON.stringify(amsIdentity()) !== JSON.stringify(projectState.ams)) {
+    projectSetMsg("AMS 已变化，请刷新并匹配",true);
     return;
   }
+  const changes = projectBaseFilaments(projectState.meta).filter(f => f.type &&
+    projectNormMat(f.type) !== projectNormMat(projectBaseSlot(f.index)?.material));
+  if (changes.length && !confirm("以下基础色将更换材料：" + changes.map(f =>
+    `#${f.index} ${f.type} → ${projectBaseSlot(f.index).material}`).join("、") + "。确认继续？")) return;
   const btn = $("#project-slice");
   btn.disabled = true;
+  $("#project-fields").disabled = $("#project-close").disabled = true;
   projectSetMsg("提交切片…");
   state.job = null;
   try {
     const body = {
-      file: projectState.file,
-      machine: state.plate.machine,
-      process: state.plate.process,
+      file: projectState.file, revision:projectState.meta.revision, ams:projectState.ams,
+      machine:"h3c-0.4", process:"h3c-020-standard", edits,
+      layout:$("#project-arrange").value, use_source:$("#project-source").value === "file",
       plate: projectState.plate,
       plan: projectPlanForServer(),
     };
@@ -3229,43 +3465,57 @@ async function projectSlice() {
     save();
     projectPollJob(r.job_id);
   } catch (e) {
-    btn.disabled = false;
+    btn.disabled = $("#project-fields").disabled = $("#project-close").disabled = false;
     projectSetMsg(e.message, true);
     toast(e.message, true);
   }
 }
 
-async function projectPollJob(id) {
+async function projectPollJob(id, failures = 0) {
   clearTimeout(projectPollTimer);
   try {
-    state.job = await api(`/jobs/${id}`);
-    const st = state.job.status;
+    const job = await api(`/jobs/${id}`);
+    if (state.job?.id !== id) {
+      $("#project-slice").disabled = $("#project-fields").disabled = $("#project-close").disabled = false;
+      projectSetMsg("已切换任务，可在预览页查看完成的项目");
+      return;
+    }
+    state.job = job;
+    const st = job.status;
     if (st === "done") {
-      $("#project-slice").disabled = false;
-      projectSetMsg("切片完成，正在打开打印页…");
+      $("#project-slice").disabled = $("#project-fields").disabled = $("#project-close").disabled = false;
+      projectSetMsg("切片完成，请核对预览");
       toast("切片完成");
       save();
-      if (state.view === "models") go("print");
+      if (state.view === "models") go("preview");
       else toast("项目切片完成");
       return;
     }
     if (st === "failed") {
-      $("#project-slice").disabled = false;
+      $("#project-slice").disabled = $("#project-fields").disabled = $("#project-close").disabled = false;
       const msg = state.job.error || "切片失败";
       projectSetMsg(String(msg).slice(0, 600), true);
       toast("切片失败", true);
       return;
     }
+    failures = 0;
     projectSetMsg(st === "running" ? "切片中…（大模型可能 1~2 分钟）" : "排队中…");
   } catch (e) {
+    if (++failures >= 5) {
+      $("#project-slice").disabled = $("#project-fields").disabled = $("#project-close").disabled = false;
+      projectSetMsg("连接中断，请在预览页核对最近任务后再重试",true);
+      return;
+    }
     projectSetMsg("查询任务失败：" + e.message, true);
   }
-  projectPollTimer = setTimeout(() => projectPollJob(id), 1500);
+  projectPollTimer = setTimeout(() => projectPollJob(id, failures), 1500);
 }
 
 // ---------------------------------------------------------------- 打印机
 
 async function renderPrint() {
+  $("#btn-upload-start").disabled = $("#btn-upload-print").disabled = true;
+  $("#print-result").textContent = "";
   await loadPrinterConfig();
   if (state.job && state.job.id && (state.job.status !== "done" || state.job.filament == null)) {
     try { state.job = await api(`/jobs/${state.job.id}`); } catch (e) { /* ignore */ }
@@ -3279,6 +3529,7 @@ async function renderPrint() {
     if (Number.isFinite(idx)) state.amsSlot = Math.max(0, Math.min(8, idx));
   }
   renderJobCard();
+  if (projJob && state.view === "print") $("#send-task").scrollIntoView({block:"start"});
   pollLive();
 }
 
@@ -3345,6 +3596,16 @@ function renderJobCard() {
     ["gcode", fmtBytes(s.gcode_bytes || 0)],
   ];
   const plateNo = Number((job.overrides || {}).__slice_plate || 0);
+  const project = job.overrides?.__project;
+  if (project?.ams) {
+    const v = project.process_values;
+    rows.splice(3,0,["参数",`${project.source_count} 项源工艺 · ${v.layer_height} mm · ${v.wall_loops} 墙 · 填充 ${v.sparse_infill_density} · ${v.enable_support==="1"?"有":"无"}支撑`],
+      ["映射",project.ams_mapping.map((slot,i)=>`#${i+1} → ${slot<0 ? "叠色" : "AMS "+(slot-28)}`).join(" · ")]);
+    for (const [slot, tray] of Object.entries(project.ams))
+      rows.push(["AMS "+slot, [tray.material,tray.sub,tray.color].filter(Boolean).join(" ")]);
+  }
+  if (s.warning_message) rows.push(["切片警告",String(s.warning_message)]);
+  if (s.rearranged) rows.push(["摆盘", "已请求重排，请核对预览中的位置和数量"]);
   if (plateNo) rows.splice(4, 0, ["盘", String(plateNo)]);
   rows.forEach(([k, v]) => box.append(el("div", "k", k), el("div", null, v)));
   const jobH3c = /h3c/i.test(job.machine || "");
@@ -3359,6 +3620,10 @@ function renderJobCard() {
   box.append(need, val);
   api(`/jobs/${job.id}/usage`).then(u => {
     const parts = Object.entries(u.slots || {}).map(([t, s]) => {
+      if (project?.ams) {
+        const slot = project.ams_mapping[Number(t)];
+        return (slot >= 28 ? "AMS " + (slot-28) : "T" + t) + " " + s.m.toFixed(2) + " m";
+      }
       const short = s.spool && s.remaining_m != null && s.remaining_m < s.m;
       return `T${Number(t) + 1} ${s.m.toFixed(2)} m`
         + (s.spool ? `（${s.spool}${short ? " ⚠不够" : ""}）` : "（没装料盘）");
@@ -3387,31 +3652,46 @@ async function savePrinter() {
 }
 
 async function testPrinter() {
-  $("#pr-state").textContent = "连接中…";
+  const result = $("#pr-state");
+  const button = $("#btn-pr-test");
+  button.disabled = true;
+  result.textContent = "连接中…";
   try {
     const r = await api("/printer/test", { method: "POST" });
-    $("#pr-state").textContent =
-      `✓ ${r.state || "ok"} · 喷嘴 ${r.nozzle ?? "?"}℃ / 热床 ${r.bed ?? "?"}℃ · ${r.software || ""}`;
+    if (r.ok !== true) throw new Error(r.detail || r.message || "打印机没有确认连接");
+    const task = String(r.print_state || r.state || "");
+    const states = {
+      FAILED:"打印任务失败", FINISH:"打印已完成", RUNNING:"打印中",
+      IDLE:"空闲", PAUSE:"打印已暂停", PREPARE:"准备打印", SLICING:"切片中",
+    };
+    const status = states[task.toUpperCase()] || STATE_ZH[task.toLowerCase()] || task;
+    const details = [status, r.nozzle != null && `喷嘴 ${r.nozzle}℃`,
+      r.bed != null && `热床 ${r.bed}℃`, r.software].filter(Boolean).join(" · ");
+    result.replaceChildren(el("strong", "connected", "✓ 连接成功"), details);
   } catch (e) {
-    $("#pr-state").textContent = "✗ " + e.message;
+    result.replaceChildren(el("strong", "offline", "✗ 连接失败"), " · " + e.message);
+  } finally {
+    button.disabled = false;
   }
 }
 
 async function sendToPrinter(start) {
   const job = state.job;
   if (!job || job.status !== "done") return;
-  if (start && !confirm(`确认在打印机上开始打印「${job.model_name}」？\n这会立刻加热并动起来。`)) return;
+  const project = job.overrides?.__project;
+  const selection = project?.plate ? `第 ${project.plate} 盘 · AMS ${Object.keys(project.ams || {}).join("、")}` : "";
+  if (start && !confirm(`确认在打印机上开始打印「${job.model_name}」${selection}？\n这会立刻加热并动起来。`)) return;
   const btns = [$("#btn-upload-print"), $("#btn-upload-start")];
   btns.forEach(b => (b.disabled = true));
   $("#print-result").textContent = start ? "上传并启动…" : "上传中…";
   const body = { start };
-  if (start) body.ams_slot = Number(state.amsSlot || 0);
+  if (start && !project) body.ams_slot = Number(state.amsSlot || 0);
   try {
     const r = await api(`/jobs/${job.id}/print`, { method: "POST", body });
     $("#print-result").textContent = start
-      ? `✓ 已上传并开始打印：${r.uploaded?.path}`
+      ? `✓ 已发送启动指令，请核对打印机状态：${r.uploaded?.path}`
       : `✓ 已上传到打印机：${r.uploaded?.path}（没有开始打印）`;
-    toast(start ? "已开始打印" : "文件已上传");
+    toast(start ? "已发送启动指令" : "文件已上传");
   } catch (e) {
     $("#print-result").textContent = "✗ " + e.message;
     toast(e.message, true);
@@ -3528,7 +3808,7 @@ function paintAms(d) {
     return;
   }
   if (live) live.textContent = `AMS 3H 在线 · ${ams.slots.length} 个槽位`;
-  if (row) row.style.display = "";
+  if (row) row.style.display = state.job?.overrides?.__project ? "none" : "";
   const sig = ams.slots.map(s => [s.index, s.material, s.sub, s.color, s.remain, s.nozzle_min, s.nozzle_max].join("|")).join(";");
   if (sig !== amsSigma) {
     amsSigma = sig;
@@ -4132,7 +4412,12 @@ async function importCfg(file) {
 
 function bind() {
   document.querySelectorAll("nav.steps button, [data-step]").forEach(b => {
-    if (b.tagName === "BUTTON" && b.dataset.step) b.onclick = () => go(b.dataset.step);
+    if (b.tagName === "BUTTON" && b.dataset.step) b.onclick = () => {
+      if (!$("#project-panel").hidden && ["plate","slice"].includes(b.dataset.step)) {
+        go("models");
+        $(b.dataset.step === "plate" ? "#project-plate" : "#project-source").scrollIntoView();
+      } else go(b.dataset.step);
+    };
   });
 
   $("#btn-upload").onclick = () => $("#upfile").click();
@@ -4144,6 +4429,7 @@ function bind() {
       try {
         const r = await api("/models", { method: "POST", form: fd });
         toast(`已上传 ${r.file}`);
+        if (files.length === 1 && r.project) openProjectEditor(r.file);
       } catch (err) { toast(`${f.name}: ${err.message}`, true); }
     }
     e.target.value = "";
@@ -4269,13 +4555,24 @@ function bind() {
     setTimeout(renderPreview, 60);
   };
   $("#pv-jobs").onchange = async (e) => {
+    const id = e.target.value;
+    previewMode = null;
+    ++previewRequest;
+    clearTimeout(previewTimer);
+    $("#pvframe").src = "about:blank";
+    $("#btn-topprint").disabled = true;
     try {
-      state.job = await api(`/jobs/${e.target.value}`);
+      const job = await api(`/jobs/${id}`);
+      if (e.target.value !== id || state.view !== "preview") return;
+      state.job = job;
       save();
       renderPreview();
     } catch (err) { toast(err.message, true); }
   };
-  $("#btn-topprint").onclick = () => go("print");
+  $("#btn-topprint").onclick = () => {
+    go("print");
+    $("#send-task").scrollIntoView({block:"start"});
+  };
 
   $("#btn-pr-save").onclick = () => savePrinter();
   $("#pr-type").onchange = () => togglePrinterFields();
@@ -4313,13 +4610,16 @@ function bind() {
   $("#btn-gcode-clear").onclick = () => { $("#gcode-log").textContent = ""; };
 
   // 直接项目 / 叠色编辑器
-  $("#project-close").onclick = () => { $("#project-panel").hidden = true; };
+  $("#project-source").onchange = projectControls;
+  $("#project-arrange").onchange = projectLayout;
+  $("#project-close").onclick = () => { ++projectRequest; $("#project-panel").hidden = true; };
   $("#project-slice").onclick = () => projectSlice();
   $("#project-reset").onclick = () => projectResetMixes();
   $("#project-automap").onclick = () => projectAutoMap();
   $("#project-plate").onchange = (e) => {
     if (!projectState) return;
     projectState.plate = parseInt(e.target.value, 10) || 1;
+    projectLayout();
     projectSave();
   };
 

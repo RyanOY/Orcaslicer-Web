@@ -233,7 +233,7 @@ def _report(cfg: dict, timeout: float = 8.0) -> dict[str, Any]:
     end = time.time() + timeout
     while time.time() < end:
         with st["lock"]:
-            if st["report"]:
+            if st["report"] and time.time() - st["at"] < 30:
                 return dict(st["report"])
         time.sleep(0.2)
     raise BambuError("打印机没有上报状态（超时）")
@@ -255,6 +255,8 @@ def _ams_info(p: dict[str, Any]) -> dict[str, Any] | None:
                 continue
             cols = tr.get("cols") or []
             color = None
+            if not cols and tr.get("tray_color"):
+                cols = [tr["tray_color"]]
             if cols and isinstance(cols[0], str) and len(cols[0]) >= 6:
                 color = "#" + cols[0][:6]
             remain = tr.get("remain")
@@ -280,6 +282,17 @@ def _ams_info(p: dict[str, Any]) -> dict[str, Any] | None:
     return {"enabled": True, "unit": 32, "slots": slots}
 
 
+def ams_snapshot(report, slots):
+    trays = {s["index"]: s for s in (_ams_info(report) or {}).get("slots", [])}
+    result = {}
+    for key in slots:
+        tray = trays.get(int(key))
+        if not tray or tray["empty"]:
+            raise BambuError(f"AMS {key} 号槽没有耗材")
+        result[str(key)] = {k: tray.get(k) or "" for k in ("material", "color", "info", "sub")}
+    return result
+
+
 def _publish(cfg: dict, payload: dict, timeout: float = 8.0) -> bool:
     st = _client_state(cfg)
     c = st["client"]
@@ -300,7 +313,7 @@ def start(cfg: dict, remote_path: str, subtask: str | None = None,
           ams_slot: int | None = None,
           ams_mapping: list[int] | None = None,
           ams_mapping2: list[dict[str, int]] | None = None,
-          plate: int = 1) -> dict[str, Any]:
+          plate: int = 1, expected_ams: dict | None = None) -> dict[str, Any]:
     """发 project_file 命令开始打印刚上传的 3mf。
 
     ams_mapping/ams_mapping2 非空时按 project filament 全量发送（混合槽 -1 /
@@ -325,6 +338,14 @@ def start(cfg: dict, remote_path: str, subtask: str | None = None,
     except BambuError:
         pass
     full_map = bool(ams_mapping)
+    if full_map and not cfg.get("use_ams", True):
+        raise BambuError("项目依赖 AMS，请先启用 AMS")
+    if full_map and str(rep.get("gcode_state", "")).upper() in ("RUNNING", "PAUSE", "PREPARE"):
+        raise BambuError("打印机已有任务，已取消启动")
+    if full_map and not is_3h:
+        raise BambuError("未确认 AMS 3H 状态，已取消启动")
+    if expected_ams and ams_snapshot(rep, expected_ams) != expected_ams:
+        raise BambuError("耗材与切片时不同，已取消启动，请重新匹配并切片")
     if full_map and is_3h and (not ams_mapping2 or len(ams_mapping2) != len(ams_mapping)):
         raise BambuError("AMS 映射长度与 ams_mapping2 不一致")
     if is_3h:

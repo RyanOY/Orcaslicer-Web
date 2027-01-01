@@ -29,6 +29,7 @@ import math
 import re
 import time
 from array import array
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -167,7 +168,7 @@ def _arc_points(x0: float, y0: float, x1: float, y1: float,
              cy + r * math.sin(a0 + sweep * k / steps)) for k in range(1, steps + 1)]
 
 
-def parse(gcode_path: Path, bin_path: Path, min_segment_mm: float = 0.001) -> dict:
+def parse(gcode_path: Path, bin_path: Path, min_segment_mm: float = 0.001, *, lightweight=False) -> dict:
     """解析 gcode、写二进制、返回 index dict。"""
     t0 = time.time()
     layers: list[Layer] = []
@@ -248,7 +249,9 @@ def parse(gcode_path: Path, bin_path: Path, min_segment_mm: float = 0.001) -> di
     chunks: list[tuple | None] = []                # 每层重排后的记录（等运动学算完再写）
     gseg = 0
 
-    with open(gcode_path, "r", encoding="utf-8", errors="replace") as src:
+    # v6 streams a layer at a time, without a whole-job motion simulation.
+    sink = bin_path.open("wb") if lightweight else nullcontext()
+    with sink as stream, open(gcode_path, "r", encoding="utf-8", errors="replace") as src:
         pos: list[float] = []
         kinds = bytearray()
         areas = bytearray()
@@ -258,7 +261,7 @@ def parse(gcode_path: Path, bin_path: Path, min_segment_mm: float = 0.001) -> di
         def flush(layer: Layer) -> None:
             nonlocal total, gseg
             n = len(kinds)
-            layer.offset = 0
+            layer.offset = stream.tell() if lightweight else 0
             layer.count = n
             if n:
                 # 按类型重排：同类型连续存放 → 前端过滤时只画一段连续区间，
@@ -295,8 +298,19 @@ def parse(gcode_path: Path, bin_path: Path, min_segment_mm: float = 0.001) -> di
                 # （Orca 的 GCodeViewer 也是预建静态缓冲、只切 range）。
                 # v7 新加的两列是 Klipper 限速后的**真实**速度/加速度，
                 # 逐段不同、拼不出小表，所以直接存 uint16（v×100、a×1）。
-                chunks.append((order, newpos, newkinds, newareas, newavals, gseg))
-            else:
+                if lightweight:
+                    rec = bytearray(20 * n)
+                    coords = memoryview(rec).cast("f")
+                    source = memoryview(array("f", newpos))
+                    for j in range(4):
+                        coords[j::5] = source[j::4]
+                    rec[16::20], rec[17::20] = newkinds, newareas
+                    attr = newavals.tobytes()
+                    rec[18::20], rec[19::20] = attr[::2], attr[1::2]
+                    stream.write(rec)
+                else:
+                    chunks.append((order, newpos, newkinds, newareas, newavals, gseg))
+            elif not lightweight:
                 chunks.append(None)
             gseg += n
             total += n
@@ -390,10 +404,11 @@ def parse(gcode_path: Path, bin_path: Path, min_segment_mm: float = 0.001) -> di
                         area_q = int(min(255, max(1, round(area / AREA_STEP))))
                     ai = attr_index()
                     # 这条 move 的运动学参数（缺省值 = Klipper 的常见默认值）
-                    mv_i = len(moves)
-                    moves.append((f_rate / 60.0 if f_rate > 0 else 60.0,
-                                  accel if accel > 0 else 3000.0,
-                                  jerk if jerk > 0 else 5.0))
+                    if not lightweight:
+                        mv_i = len(moves)
+                        moves.append((f_rate / 60.0 if f_rate > 0 else 60.0,
+                                      accel if accel > 0 else 3000.0,
+                                      jerk if jerk > 0 else 5.0))
                     px, py = x, y
                     for qx, qy in pts:
                         dx, dy = qx - px, qy - py
@@ -409,17 +424,20 @@ def parse(gcode_path: Path, bin_path: Path, min_segment_mm: float = 0.001) -> di
                             if (path_open and prev_end is not None
                                     and abs(prev_end[0] - px) < 1e-6
                                     and abs(prev_end[1] - py) < 1e-6):
-                                seg_new.append(0)
+                                if not lightweight:
+                                    seg_new.append(0)
                             else:
-                                seg_new.append(1)
+                                if not lightweight:
+                                    seg_new.append(1)
                                 path_open = True
                                 cur.paths += 1
                                 path_count += 1
                             prev_end = (qx, qy)
-                            seg_len.append(seglen)
-                            seg_dx.append(dx / seglen)
-                            seg_dy.append(dy / seglen)
-                            seg_mv.append(mv_i)
+                            if not lightweight:
+                                seg_len.append(seglen)
+                                seg_dx.append(dx / seglen)
+                                seg_dy.append(dy / seglen)
+                                seg_mv.append(mv_i)
                             pos.extend((px, py, qx, qy))
                             kinds.append(seg_type)
                             areas.append(area_q)
@@ -555,11 +573,12 @@ def parse(gcode_path: Path, bin_path: Path, min_segment_mm: float = 0.001) -> di
             flush(cur)
 
     # ---- 运动学：Klipper 的 lookahead 限速 → 每段真实速度/加速度 ----
-    vact, aeff = _velocity_profile(seg_len, seg_dx, seg_dy, seg_mv, seg_new, moves)
+    vact, aeff = ([], []) if lightweight else _velocity_profile(
+        seg_len, seg_dx, seg_dy, seg_mv, seg_new, moves)
 
     # 现在才落盘：vact/aeff 是逐段算出来的，必须等整条路径算完。
     bin_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(bin_path, "wb") as out:
+    with (nullcontext() if lightweight else open(bin_path, "wb")) as out:
         for k, ch in enumerate(chunks):
             ly = layers[k] if k < len(layers) else None
             if ly is not None:
@@ -596,6 +615,9 @@ def parse(gcode_path: Path, bin_path: Path, min_segment_mm: float = 0.001) -> di
 
     bbox = None
     if gminx != float("inf"):
+        if not math.isfinite(gminz):
+            heights = [ly.z for ly in layers if ly.count]
+            gminz, gmaxz = min(heights, default=0.), max(heights, default=0.)
         bbox = [round(gminx, 3), round(gminy, 3), round(gminz, 3),
                 round(gmaxx, 3), round(gmaxy, 3), round(gmaxz, 3)]
 
@@ -679,9 +701,9 @@ def parse(gcode_path: Path, bin_path: Path, min_segment_mm: float = 0.001) -> di
         stride = min(stride, max(1, len(layers) // 30))
 
     return {
-        "version": 7,
+        "version": 6 if lightweight else 7,
         "area_step": AREA_STEP,
-        "stride": 24,
+        "stride": 20 if lightweight else 24,
         "type_names": TYPE_NAMES,
         "type_labels": TYPE_LABELS,
         "attr_keys": ["tool", "speed", "fan", "temp", "accel", "jerk"],

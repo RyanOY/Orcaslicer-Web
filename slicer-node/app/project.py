@@ -8,6 +8,9 @@ copy with replaced project settings while keeping 3D/ and paint untouched.
 from __future__ import annotations
 
 import json
+import shutil
+import math
+from . import project_process
 import re
 import zipfile
 from pathlib import Path
@@ -82,12 +85,34 @@ def read_meta(settings, name: str) -> dict[str, Any]:
     st = path.stat()
     key = str(path)
     hit = _META_CACHE.get(key)
-    if hit and hit[0] == st.st_size and hit[1] == int(st.st_mtime):
+    if hit and hit[0] == st.st_size and hit[1] == st.st_mtime_ns:
         return hit[2]
     try:
         zf = zipfile.ZipFile(path)
     except zipfile.BadZipFile as e:
         raise ProjectError("3MF 不是 zip: %s" % e) from e
+    with zf:
+        data = _metadata(zf, path)
+    data["revision"] = f"{st.st_size}-{st.st_mtime_ns}"
+    if len(_META_CACHE) >= 64:
+        _META_CACHE.pop(next(iter(_META_CACHE)), None)
+    _META_CACHE[key] = (st.st_size, st.st_mtime_ns, data)
+    return data
+
+
+def thumbnail(path, plate):
+    with zipfile.ZipFile(path) as archive:
+        for stem in ("plate_", "top_", "plate_no_light_"):
+            name = f"Metadata/{stem}{plate}.png"
+            if name in archive.namelist() and archive.getinfo(name).file_size <= 4_194_304:
+                png = archive.read(name)
+                if (png.startswith(b"\x89PNG\r\n\x1a\n") and len(png) >= 24
+                        and max(int.from_bytes(png[i:i+4], "big") for i in (16, 20)) <= 2048):
+                    return png
+    raise ProjectError("此盘没有缩略图")
+
+
+def _metadata(zf, path):
     names = zf.namelist()
     try:
         ps = json.loads(zf.read("Metadata/project_settings.config"))
@@ -109,6 +134,7 @@ def read_meta(settings, name: str) -> dict[str, Any]:
     ratios = ps.get("filament_mixed_sublayer_ratios") or []
     gradients = ps.get("filament_mixed_gradient") or []
     gradients_range = ps.get("filament_mixed_gradient_range") or []
+    per_part = ps.get("filament_mixed_gradient_per_part") or []
     gradients_curve = ps.get("filament_mixed_gradient_curve") or []
     types = ps.get("filament_type") or []
 
@@ -132,6 +158,7 @@ def read_meta(settings, name: str) -> dict[str, Any]:
             "gradient_start": gr[0] if len(gr) >= 1 else 0.1,
             "gradient_end": gr[1] if len(gr) >= 2 else 0.9,
             "gradient_curve": str(curve or ""),
+            "per_part": _bool_at(per_part, i),
         })
 
     # plates/objects from model_settings.config
@@ -243,7 +270,7 @@ def read_meta(settings, name: str) -> dict[str, Any]:
         "has_mixed": bool(mixes),
         "source": "bambu-project" if ps.get("printer_model") else "project",
     }
-    _META_CACHE[key] = (st.st_size, int(st.st_mtime), data)
+    data["process"] = project_process.extract(ps)
     return data
 
 
@@ -304,13 +331,16 @@ def prepare_source(path: Path, dest: Path, project_settings: dict[str, Any],
                 continue
             if low == "metadata/slice_info.config":
                 continue
-            data = zf.read(name)
-            if low.endswith("model_settings.config"):
-                text = _strip_plate_mapping(data.decode("utf-8", "replace"))
-                if extruder_remap is not None:
-                    text = _remap_model_extruders(text, int(extruder_remap))
-                data = text.encode("utf-8")
-            out.writestr(item, data)
+            if low.endswith((".gcode", ".gcode.md5", "custom_gcode_per_layer.xml")):
+                continue
+            if not low.endswith("model_settings.config"):
+                with zf.open(item) as src, out.open(item.filename, "w") as dst:
+                    shutil.copyfileobj(src, dst, 1024 * 1024)
+                continue
+            text = _strip_plate_mapping(zf.read(name).decode("utf-8", "replace"))
+            if extruder_remap is not None:
+                text = _remap_model_extruders(text, int(extruder_remap))
+            out.writestr(item, text.encode("utf-8"))
         out.writestr("Metadata/project_settings.config",
                      json.dumps(project_settings, ensure_ascii=False, indent=4))
 
@@ -430,17 +460,19 @@ def build_project(meta: dict[str, Any], base_map: dict[int, int],
         for c in comps:
             if c not in base_ids:
                 raise ProjectError("叠色 %d 的组件 %s 不是物理基础色" % (idx, c))
+        if len({base_map[c] for c in comps}) != len(comps):
+            raise ProjectError("叠色组件必须使用不同的 AMS 槽")
         comp_docs = [base_docs[c] for c in comps]
         mats = [_doc_type(d).upper() for d in comp_docs]
         if len(set(mats)) > 1:
             raise ProjectError("叠色 %d 的组件材料不一致：%s" % (idx, " / ".join(mats)))
-        gradient = bool(m.get("gradient", False))
+        gradient = bool(m.get("gradient", f.get("gradient", False)))
         if gradient and len(comps) != 2:
             raise ProjectError("Z 渐变只支持 2 个组件的叠色（叠色 %d）" % idx)
         if gradient:
             try:
-                gs = float(m.get("gradient_start", 0.1))
-                ge = float(m.get("gradient_end", 0.9))
+                gs = float(m.get("gradient_start", f.get("gradient_start", 0.1)))
+                ge = float(m.get("gradient_end", f.get("gradient_end", 0.9)))
             except (TypeError, ValueError):
                 raise ProjectError("叠色 %d 的渐变起止比例不是数字" % idx) from None
             if not (0 < gs < 1 and 0 < ge < 1):
@@ -450,6 +482,8 @@ def build_project(meta: dict[str, Any], base_map: dict[int, int],
             ratios = [0.5, 0.5]
         else:
             raw_ratios = m.get("ratios") or f.get("ratios") or []
+            if len(raw_ratios) != len(comps) or any(not math.isfinite(float(x)) or float(x) <= 0 for x in raw_ratios):
+                raise ProjectError("叠色比例必须为正数，且数量与组件一致")
             ratios = _normalise_ratio(list(raw_ratios), len(comps))
             if abs(sum(float(x) for x in (m.get("ratios") or raw_ratios)) - 1.0) > 0.02:
                 raise ProjectError("叠色 %d 的比例合计必须为 100%%" % idx)
@@ -474,8 +508,10 @@ def build_project(meta: dict[str, Any], base_map: dict[int, int],
         ratio_arr.append(",".join("%.4f" % r for r in ratios))
         grad_arr.append("1" if gradient else "0")
         grad_range_arr.append(("%.4f,%.4f" % (gs, ge)) if gradient else "")
-        grad_curve_arr.append("")
-        grad_per_part_arr.append("0")
+        unchanged = (gradient and comps == f.get("components") and
+                     gs == f.get("gradient_start") and ge == f.get("gradient_end"))
+        grad_curve_arr.append(f.get("gradient_curve", "") if unchanged else "")
+        grad_per_part_arr.append("1" if gradient and f.get("per_part") else "0")
 
     settings: dict[str, Any] = {
         "filament_settings_id": names,
@@ -514,3 +550,39 @@ def build_project(meta: dict[str, Any], base_map: dict[int, int],
         "types": dict(zip([int(f["index"]) for f in filas], types)),
         "names": dict(zip([int(f["index"]) for f in filas], names)),
     }
+
+
+def regional_effects(meta, effects, slots, docs, trays):
+    """Keep painted indices stable. Reuse physical channels and append missing ones."""
+    if not isinstance(effects, dict) or meta["mixed_count"]:
+        raise ProjectError("已有叠色的项目请直接编辑原配方")
+    rows = [dict(f) for f in meta["filaments"]]
+    physical = {slot: i for i, slot in slots.items() if str(i) not in effects}
+    mixes = {}
+    for key, effect in effects.items():
+        idx = int(key)
+        if idx not in slots or not isinstance(effect, dict) or str(idx) != key:
+            raise ProjectError("区域颜色编号错误")
+        first = slots.pop(idx)
+        docs.pop(idx)
+        second = int(effect["second"])
+        if first == second or second not in trays:
+            raise ProjectError("区域配色需要两个不同的槽")
+        components = []
+        for slot in (first, second):
+            if slot not in physical:
+                number = len(rows) + 1
+                physical[slot] = number
+                rows.append({"index": number, "mixed": False})
+                slots[number], docs[number] = slot, trays[slot]
+            components.append(physical[slot])
+        ratio = float(effect["ratio"])
+        if not 0 < ratio < 1:
+            raise ProjectError("混色比例必须在 0 和 1 之间")
+        rows[idx - 1]["mixed"] = True
+        mixes[idx] = {"components": components, "ratios": [ratio, 1-ratio],
+                      "gradient": effect.get("gradient") is True,
+                      "gradient_start": ratio, "gradient_end": effect.get("end", .9)}
+    return {**meta, "filaments": rows, "filament_count": len(rows),
+            "base_count": len(slots),
+            "mixed_count": len(mixes)}, mixes

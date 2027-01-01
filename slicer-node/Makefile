@@ -1,4 +1,4 @@
-VERSION   ?= 0.12.0
+VERSION   ?= 0.13.3
 BASE_IMAGE ?= ubuntu:24.04
 PORT      ?= 8039
 CONTAINER ?= orcaweb3d
@@ -21,6 +21,9 @@ web:
 	docker cp web/print.css     $(CONTAINER):/app/web/print.css
 	docker cp web/index.html    $(CONTAINER):/app/web/index.html
 	docker cp viewer/index.html $(CONTAINER):/app/viewer/index.html
+	docker cp viewer/pages.js  $(CONTAINER):/app/viewer/pages.js
+	docker cp viewer/shell.js  $(CONTAINER):/app/viewer/shell.js
+	docker cp viewer/layers.html $(CONTAINER):/app/viewer/layers.html
 	docker exec -u 0 $(CONTAINER) chmod -R a+rX /app/web /app/viewer
 	@echo "前端已热更；浏览器请强刷（Ctrl/Cmd+Shift+R）"
 

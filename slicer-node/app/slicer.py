@@ -262,11 +262,6 @@ async def run_slice(settings: Settings, work_dir: Path, model: Path,
         filament_json = paths[0] if len(paths) == 1 else paths
 
     logfile = work_dir / "orca.log"
-    argv = build_argv(settings, model, outdir, machine_json, process_json,
-                      filament_json, logfile, slice_plate=slice_plate,
-                      allow_newer=allow_newer, allow_mix_temp=allow_mix_temp,
-                      arrange=arrange)
-
     # OrcaSlicer 的 AppDir 由 ORCA_BIN 推导：AppRun 在 AppDir 根目录，
     # 旧的自编译布局则是 <AppDir>/bin/orca-slicer。
     ob = Path(settings.orca_bin)
@@ -281,21 +276,51 @@ async def run_slice(settings: Settings, work_dir: Path, model: Path,
         "TMPDIR": str(work_dir),
     }
 
-    started = time.time()
-    with open(logfile, "ab") as log_fp:
-        proc = await asyncio.create_subprocess_exec(
-            *argv, stdout=log_fp, stderr=asyncio.subprocess.STDOUT, cwd=str(work_dir), env=env,
-        )
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=timeout)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
+    project = (overrides or {}).get("__project") or {}
+    direct = bool(slice_plate and project.get("file"))
+    retry_layout = direct and project.get("layout") == "auto" and arrange == ""
+    gcode_name = "plate_%d.gcode" % (slice_plate if slice_plate > 0 else 1)
+    started = time.monotonic()
+    while True:
+        argv = build_argv(settings, model, outdir, machine_json, process_json,
+                          filament_json, logfile, slice_plate=slice_plate,
+                          allow_newer=allow_newer, allow_mix_temp=allow_mix_temp,
+                          arrange=arrange)
+        remaining = timeout - (time.monotonic() - started)
+        if remaining <= 0:
             raise SliceError("超时（%ss）" % timeout)
+        with open(logfile, "ab") as log_fp:
+            proc = await asyncio.create_subprocess_exec(
+                *argv, stdout=log_fp, stderr=asyncio.subprocess.STDOUT, cwd=str(work_dir), env=env,
+            )
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                raise SliceError("超时（%ss）" % timeout)
 
-    elapsed = round(time.time() - started, 2)
-    gcode_name = "plate_%d.gcode" % (slice_plate if slice_plate and slice_plate > 0 else 1)
-    summary = _summarize(outdir, gcode_name)
+        summary = _summarize(outdir, gcode_name)
+        empty = str(summary.get("return_code")) == "-50" or (
+            summary.get("return_code") is None and proc.returncode == 206)
+        if not (empty and retry_layout):
+            break
+        # Keep both attempts isolated. Never pick up another plate or a stale export.
+        retry_layout = False
+        outdir.rename(work_dir / "out-before-rearrange")
+        outdir.mkdir()
+        arrange = "1"
+        with logfile.open("a", encoding="utf-8") as log:
+            log.write(f"\n[OrcaWeb] rc=-50, retry --slice {slice_plate} --arrange 1\n")
+
+    elapsed = round(time.monotonic() - started, 2)
+    if direct:
+        summary["rearranged"] = arrange == "1"
+        if empty:
+            hint = ("已尝试重排，请检查盘内是否有可打印对象，以及尺寸是否超出 H3C 的打印范围。"
+                    if arrange == "1" else "请核对盘号，或选择「直接重排」后再试。")
+            raise SliceError(f"第 {slice_plate} 盘没有完整落在打印范围内的可打印对象。{hint}"
+                             f"（exit={proc.returncode} rc=-50）")
     summary["wall_seconds"] = elapsed
     summary["exit_code"] = proc.returncode
 

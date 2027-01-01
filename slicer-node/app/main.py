@@ -23,7 +23,7 @@ from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFil
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import moonraker
+from . import moonraker, project_process, preview_shell
 from . import bambu
 from . import plate as plate_mod
 from . import models as model_mod
@@ -46,7 +46,7 @@ manager = JobManager(settings)
 schema = Schema(Path(__file__).parent / "schema" / "params.json")
 ledger = spools_mod.Ledger(Path(settings.data_dir) / "spools.json")
 VERSION = {"orca": None}
-APP_VERSION = "0.12.0"   # 与 FastAPI 的 version、/health 的 version 保持一致
+APP_VERSION = "0.13.3"   # 与 FastAPI 的 version、/health 的 version 保持一致
 _preview_cache: dict[str, dict] = {}
 
 
@@ -330,11 +330,13 @@ async def models_list() -> dict[str, Any]:
 
 @app.post("/models", status_code=201)
 async def models_upload(file: UploadFile = File(...)) -> dict[str, Any]:
-    raw = await file.read()
-    if len(raw) > MAX_UPLOAD:
+    if file.size is not None and file.size > MAX_UPLOAD:
+        raise HTTPException(413, "文件超过 300 MB")
+    if file.size is None and len(await file.read(MAX_UPLOAD + 1)) > MAX_UPLOAD:
         raise HTTPException(413, "文件超过 %d MB" % (MAX_UPLOAD // 1024 // 1024))
+    await file.seek(0)
     try:
-        return model_mod.save_upload(settings, file.filename or "model.stl", raw)
+        return await asyncio.to_thread(model_mod.save_upload, settings, file.filename or "model.stl", file.file)
     except model_mod.ModelError as e:
         raise HTTPException(400, str(e)) from e
     except Exception as e:  # noqa: BLE001
@@ -371,11 +373,23 @@ async def model_mesh(name: str, request: Request, part: str | None = None):
 async def model_project(name: str) -> dict[str, Any]:
     """读取已涂色/混色 3MF 的项目级颜色信息（不改变原文件）。"""
     try:
-        return project_mod.read_meta(settings, name)
-    except project_mod.ProjectError as e:
+        meta = await asyncio.to_thread(project_mod.read_meta, settings, name)
+        defaults = prof.load(settings, "process", "h3c-020-standard")
+        return {**meta, "controls": project_process.EDITABLE,
+                "defaults": {k: defaults.get(k) for k in project_process.EDITABLE}}
+    except (project_mod.ProjectError, zipfile.BadZipFile, prof.ProfileError) as e:
         raise HTTPException(400, str(e)) from e
     except model_mod.ModelError as e:
         raise HTTPException(404, str(e)) from e
+
+
+@app.get("/models/{name}/thumbnail/{plate}")
+def project_thumbnail(name: str, plate: int):
+    try:
+        png = project_mod.thumbnail(model_mod.path_of(settings, name), plate)
+    except (project_mod.ProjectError, model_mod.ModelError, zipfile.BadZipFile, OSError) as e:
+        raise HTTPException(404, "没有盘预览") from e
+    return Response(png, media_type="image/png", headers={"Cache-Control": "private, max-age=600"})
 
 
 def _plan_base_map(plan: dict[str, Any], meta: dict[str, Any]) -> dict[int, int]:
@@ -481,7 +495,7 @@ def _plan_effect(plan: dict[str, Any], meta: dict[str, Any],
         raise HTTPException(400, "混色比例必须是数字") from None
     if len(ratios) != 1 + len(extras):
         raise HTTPException(400, "混色比例数量必须和颜色数量一致")
-    if any(r <= 0 for r in ratios):
+    if any(not math.isfinite(r) or r <= 0 for r in ratios):
         raise HTTPException(400, "混色比例必须大于 0")
     if abs(sum(ratios) - 1.0) > 0.02:
         raise HTTPException(400, "混色比例合计必须为 100%")
@@ -570,17 +584,28 @@ async def project_slice(payload: dict = Body(default={})) -> JSONResponse:
     if not name or not machine or not process:
         raise HTTPException(400, "要选 3MF、机器和工艺配置")
     try:
-        plate = int(payload.get("plate") or 1)
+        plate = int(payload.get("plate", 1))
     except (TypeError, ValueError):
         raise HTTPException(400, "盘号不对") from None
     try:
-        meta = project_mod.read_meta(settings, name)
-    except project_mod.ProjectError as e:
+        meta = await asyncio.to_thread(project_mod.read_meta, settings, name)
+    except (project_mod.ProjectError, zipfile.BadZipFile, prof.ProfileError) as e:
         raise HTTPException(400, str(e)) from e
     except model_mod.ModelError as e:
         raise HTTPException(404, str(e)) from e
+    if payload.get("revision", meta["revision"]) != meta["revision"]:
+        raise HTTPException(409, "文件已更换，请重新打开项目")
+    if plate < 1:
+        raise HTTPException(400, "盘号必须大于零")
+    # Honour older clients that explicitly selected whether to rearrange.
+    layout = payload.get("layout")
+    if layout is None:
+        layout = ("rearrange" if payload.get("arrange") is True else
+                  "preserve" if payload.get("arrange") is False else "auto")
+    if layout not in ("auto", "rearrange", "preserve"):
+        raise HTTPException(400, "未知的摆盘方式")
     plates = {int(p["id"]) for p in meta.get("plates") or []}
-    if plates and plate not in plates:
+    if plate not in (plates or {1}):
         raise HTTPException(400, "这个 3MF 没有 %s 号盘" % plate)
 
     try:
@@ -590,11 +615,18 @@ async def project_slice(payload: dict = Body(default={})) -> JSONResponse:
         raise HTTPException(400, str(e)) from e
     if "h3c" not in machine.lower() and "H3C" not in json.dumps(machine_doc, ensure_ascii=False):
         raise HTTPException(400, "直接项目叠色目前只支持 H3C 机型")
+    use_source = payload.get("use_source", True)
+    if not isinstance(use_source, bool):
+        raise HTTPException(400, "工艺来源无效")
+    try:
+        applied = project_process.apply(process_doc, meta["process"], use_source, payload.get("edits", {}))
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
     cfg = load_printer()
     if not _is_bambu(cfg):
         raise HTTPException(400, "叠色项目的 AMS 映射需要拓竹打印机配置")
     try:
-        rep = bambu._report(cfg, timeout=6.0)
+        rep = await asyncio.to_thread(bambu._report, cfg, timeout=6.0)
     except printer_mod.PrinterError as e:
         raise HTTPException(400, "读不到打印机/AMS 状态：%s" % e) from e
 
@@ -602,6 +634,8 @@ async def project_slice(payload: dict = Body(default={})) -> JSONResponse:
     mix_map = _plan_mix_map(plan, meta)
     effect = _plan_effect(plan, meta, base_map)
     base_ids = [int(f["index"]) for f in meta["filaments"] if not f.get("mixed")]
+    if set(base_map) != set(base_ids):
+        raise HTTPException(400, "请为每个基础色指定 AMS")
     docs_by_index: dict[int, dict[str, Any]] = {}
     doc_by_slot: dict[int, dict[str, Any]] = {}
     for idx in base_ids:
@@ -628,8 +662,23 @@ async def project_slice(payload: dict = Body(default={})) -> JSONResponse:
         effective_meta, base_map, docs_by_index, mix_map, extruder_remap = _effect_meta(
             meta, effect, base_map, docs_by_index, mix_map, extra_docs)
     try:
+        regions = plan.get("regions")
+        if regions:
+            if effect or not isinstance(regions, dict):
+                raise project_mod.ProjectError("区域配色方案无效")
+            for recipe in regions.values():
+                second = int(recipe["second"])
+                if second not in doc_by_slot:
+                    doc_by_slot[second] = _ams_filament_doc("ams:%d" % second, rep=rep, cfg=cfg)
+            effective_meta, mix_map = project_mod.regional_effects(
+                meta, regions, base_map, docs_by_index, doc_by_slot)
+        snapshot = bambu.ams_snapshot(rep, doc_by_slot)
+        expected = payload.get("ams")
+        if expected is not None and (not isinstance(expected, dict) or
+                                     any(expected.get(k) != v for k, v in snapshot.items())):
+            raise HTTPException(409, "AMS 耗材已经变化，请刷新配色")
         built = project_mod.build_project(effective_meta, base_map, docs_by_index, mix_map)
-    except project_mod.ProjectError as e:
+    except (project_mod.ProjectError, prof.ProfileError, KeyError, ValueError, TypeError, bambu.BambuError) as e:
         raise HTTPException(400, str(e)) from e
 
     try:
@@ -640,7 +689,7 @@ async def project_slice(payload: dict = Body(default={})) -> JSONResponse:
     work = Path(tempfile.mkdtemp(prefix="proj-", dir=str(_tmp_dir())))
     prepared = work / "source.3mf"
     try:
-        project_mod.prepare_source(src_path, prepared, built["settings"],
+        await asyncio.to_thread(project_mod.prepare_source, src_path, prepared, built["settings"],
                                    extruder_remap=extruder_remap)
     except Exception as e:  # noqa: BLE001
         shutil.rmtree(work, ignore_errors=True)
@@ -652,18 +701,18 @@ async def project_slice(payload: dict = Body(default={})) -> JSONResponse:
         "base_count": effective_meta["base_count"], "mixed_count": effective_meta["mixed_count"],
         "ams_mapping": built["ams_mapping"], "ams_mapping2": built["ams_mapping2"],
         "effect": effect["mode"] if effect else None,
+        "ams": snapshot, "process_values": applied, "use_source": use_source,
+        "source_count": len(meta["process"]["values"]) if use_source else 0,
     }
     ov = {"__slice_plate": plate, "__allow_newer": True, "__allow_mix_temp": True,
           "__project": proj_marker}
-    if plate != 1:
-        # plates copied from another printer model can sit off this bed; let the
-        # slicer place those secondary plates.  Plate 1 keeps its original layout.
-        ov["__arrange"] = "1"
+    ov["__arrange"] = {"auto": "", "preserve": "0", "rearrange": "1"}[layout]
+    proj_marker["layout"] = layout
     docs = {"machine": machine_doc, "process": process_doc, "filaments": built["docs"]}
     if effect:
         label = "颜色效果 %s" % ("混色" if effect["mode"] == "mix" else "渐变")
     else:
-        label = "叠色项目 %d 色 / %d 混合" % (meta["base_count"], meta["mixed_count"])
+        label = "项目 %d 基础色 / %d 混合" % (effective_meta["base_count"], effective_meta["mixed_count"])
     job = manager.submit(prepared, name, machine, process, label, docs, ov)
     shutil.rmtree(work, ignore_errors=True)
     return JSONResponse(status_code=202, content={"job_id": job.id, "status": job.status,
@@ -1260,6 +1309,10 @@ async def job_preview(job_id: str, request: Request):
         raise HTTPException(404, "没有这个任务")
     index = dict(_preview_index(job_id))
     index["tool_colors"] = _job_tool_colors(job)
+    if not job.preview_bin or not Path(job.preview_bin).is_file():
+        raise HTTPException(409, "走线文件不存在，请重新生成预览")
+    index["paging"] = {"size": PREVIEW_PAGE, "run": PREVIEW_RUN, "shell": True,
+                       "revision": str(Path(job.preview_bin).stat().st_mtime_ns)}
     index["effect"] = _job_effect(job)
     body = json.dumps(index, ensure_ascii=False, separators=(",", ":")).encode()
     headers = {"Vary": "Accept-Encoding", "Cache-Control": "public, max-age=3600"}
@@ -1267,6 +1320,82 @@ async def job_preview(job_id: str, request: Request):
         body = gzip.compress(body, 6)
         headers["Content-Encoding"] = "gzip"
     return Response(content=body, media_type="application/json", headers=headers)
+
+
+# Fixed-size pages keep geometry allocations independent of the G-code size.
+PREVIEW_PAGE = 32768
+PREVIEW_RUN = 64
+
+
+def _page_records(src, index, start, count):
+    version = int(index.get("version") or 0)
+    if version >= 6:
+        stride = 24 if version >= 7 else 20
+        src.seek(start * stride)
+        return src.read(count * stride)
+    # Legacy layers store coordinates, types, area and attribute indices separately.
+    # Only read the requested slices, even for a very dense single layer.
+    stride = 20 if version >= 5 else (18 if version >= 4 else 17)
+    parts = bytearray()
+    for layer in index["layers"]:
+        base = layer["offset"]
+        n = layer["count"]
+        first = base // stride
+        lo, hi = max(start-first, 0), min(start+count-first, n)
+        if lo >= hi:
+            continue
+        size = hi-lo
+
+        def column(offset, width):
+            src.seek(base + offset*n + width*lo)
+            return src.read(width*size)
+
+        parts.extend(_pack_interleaved(column(0, 16), column(16, 1),
+                                      column(17, 1) if version >= 4 else bytes(size),
+                                      column(18, 2) if version >= 5 else bytes(2*size), size))
+        if first + hi >= start + count:
+            break
+    return bytes(parts)
+
+
+def _preview_path(job_id: str, revision: str) -> Path:
+    job = manager.get(job_id)
+    if not job or not job.preview_bin or not Path(job.preview_bin).is_file():
+        raise HTTPException(404, "没有可用的预览")
+    path = Path(job.preview_bin)
+    if job.preview_status != "ready" or revision != str(path.stat().st_mtime_ns):
+        raise HTTPException(409, "预览已更新，请重新加载")
+    return path
+
+
+@app.get("/jobs/{job_id}/preview/shell")
+def preview_rotation_shell(job_id: str, revision: str):
+    path = _preview_path(job_id, revision)
+    data = preview_shell.build(path, _preview_index(job_id))
+    if not data:
+        return Response(status_code=204)
+    return Response(data, media_type="application/octet-stream",
+                    headers={"Cache-Control": "private, max-age=86400"})
+
+
+@app.get("/jobs/{job_id}/preview/page")
+def preview_page(job_id: str, number: int, revision: str):
+    path = _preview_path(job_id, revision)
+    index = _preview_index(job_id)
+    total = index["segment_count"]
+    if number < -1 or number * PREVIEW_PAGE >= total or (number == -1 and total <= PREVIEW_PAGE):
+        raise HTTPException(416, "预览页超出范围")
+    with path.open("rb") as src:
+        if number == -1:
+            # Temporary drag view. Full-detail pages replace it when motion stops.
+            runs = PREVIEW_PAGE // PREVIEW_RUN
+            data = b"".join(_page_records(src, index, i * (total-PREVIEW_RUN) // (runs-1),
+                                          PREVIEW_RUN) for i in range(runs))
+        else:
+            start = number * PREVIEW_PAGE
+            data = _page_records(src, index, start, min(total-start, PREVIEW_PAGE))
+    return Response(data, media_type="application/octet-stream",
+                    headers={"Cache-Control": "private, max-age=86400"})
 
 
 @app.get("/jobs/{job_id}/preview/bin")
@@ -1355,6 +1484,8 @@ async def job_preview_rebuild(job_id: str):
         raise HTTPException(404, "没有这个任务")
     if not job.gcode_path or not Path(job.gcode_path).is_file():
         raise HTTPException(409, "任务状态=%s，还没有 gcode" % job.status)
+    if job.preview_status == "pending":
+        raise HTTPException(409, "正在生成预览")
     job.preview_status = "pending"
     await manager.build_preview(job, Path(job.gcode_path))
     if job.summary.get("preview_error"):
@@ -1440,7 +1571,7 @@ async def printer_put(payload: dict = Body(...)) -> dict[str, Any]:
 async def printer_test() -> dict[str, Any]:
     cfg = load_printer()
     try:
-        return bambu.ping(cfg) if _is_bambu(cfg) else printer_mod.ping(cfg)
+        return await asyncio.to_thread(bambu.ping if _is_bambu(cfg) else printer_mod.ping, cfg)
     except printer_mod.PrinterError as e:
         raise HTTPException(502, str(e)) from e
 
@@ -1462,6 +1593,18 @@ def _gcode_nozzle_map(path: Path) -> list[int] | None:
 
 @app.post("/jobs/{job_id}/print")
 async def job_print(job_id: str, payload: dict = Body(default={})) -> dict[str, Any]:
+    if not isinstance(payload.get("start", False), bool):
+        raise HTTPException(400, "开始打印需要明确确认")
+    if _sending.locked():
+        raise HTTPException(409, "正在发送任务，请勿重复操作")
+    async with _sending:
+        return await asyncio.to_thread(_send_job, job_id, payload)
+
+
+_sending = asyncio.Lock()
+
+
+def _send_job(job_id, payload):
     """上传 gcode 到打印机。start=True 时才会真的开始打印（需要二次确认）。"""
     job = manager.get(job_id)
     if job is None:
@@ -1523,8 +1666,22 @@ async def job_print(job_id: str, payload: dict = Body(default={})) -> dict[str, 
             force_slot = slot
     # H3C：优先上传切片时导出的完整 3mf（带 slice_info/喷头映射），否则退回 gcode 打包
     tmf = src.parent / "plate.3mf"
+    if is_h3c and proj:
+        target = int(job.overrides.get("__slice_plate") or 1)
+        if src.name != f"plate_{target}.gcode":
+            raise HTTPException(409, "任务盘号与切片文件不一致")
+        try:
+            with zipfile.ZipFile(tmf) as package:
+                if ("Metadata/" + src.name not in package.namelist()
+                        or "Metadata/slice_info.config" not in package.namelist()):
+                    raise HTTPException(409, "切片包缺少目标盘或喷头信息，请重新切片")
+        except (zipfile.BadZipFile, OSError) as e:
+            raise HTTPException(409, "缺少完整 H3C 切片包，请检查切片器版本") from e
     upload_src = tmf if (is_h3c and tmf.is_file()) else src
     try:
+        if proj and payload.get("start") and proj.get("ams"):
+            if bambu.ams_snapshot(bambu._report(cfg), proj["ams"]) != proj["ams"]:
+                raise HTTPException(409, "AMS 耗材发生变化，未发送。请重新匹配并切片")
         up = bambu.upload(cfg, upload_src, remote_name,
                           model_id="N10" if is_h3c else None) if _is_bambu(cfg) \
             else printer_mod.upload(cfg, src, remote_name)
@@ -1540,7 +1697,8 @@ async def job_print(job_id: str, payload: dict = Body(default={})) -> dict[str, 
                                               else payload.get("ams_slot"),
                                               ams_mapping=force_mapping,
                                               ams_mapping2=force_mapping2,
-                                              plate=plate_no)
+                                              plate=plate_no,
+                                              expected_ams=proj.get("ams") if proj else None)
             else:
                 result["start"] = printer_mod.start(cfg, up["path"])
             result["started"] = True
@@ -1556,7 +1714,7 @@ async def job_print(job_id: str, payload: dict = Body(default={})) -> dict[str, 
 @app.get("/printer/live")
 async def printer_live() -> dict[str, Any]:
     try:
-        return _live(load_printer())
+        return await asyncio.to_thread(_live, load_printer())
     except printer_mod.PrinterError as e:
         raise HTTPException(502, str(e)) from e
 
@@ -1695,7 +1853,7 @@ async def job_usage(job_id: str) -> dict[str, Any]:
         raise HTTPException(404, "没有这个任务")
     if not job.gcode_path or not Path(job.gcode_path).is_file():
         raise HTTPException(409, "任务还没有 gcode（状态=%s）" % job.status)
-    data = usage_mod.scan(job.gcode_path)
+    data = await asyncio.to_thread(usage_mod.scan, job.gcode_path)
     state = ledger.state()
     mapping = {}
     for tool, metres in data["per_tool_m"].items():
@@ -1717,7 +1875,7 @@ async def spool_record(payload: dict = Body(...)) -> dict[str, Any]:
         raise HTTPException(404, "没有这个任务")
     if not job.gcode_path or not Path(job.gcode_path).is_file():
         raise HTTPException(409, "任务没有 gcode")
-    data = usage_mod.scan(job.gcode_path)
+    data = await asyncio.to_thread(usage_mod.scan, job.gcode_path)
     rec = ledger.record(job_id=job_id, filename=Path(job.gcode_path).name,
                         per_tool_m=data["per_tool_m"], total_m=data["total_m"],
                         source="gcode", note=str(payload.get("note") or "手动记账"))
@@ -2046,8 +2204,8 @@ async def slice_error_handler(_request, exc: SliceError):  # pragma: no cover
 
 
 # 静态页面：/ 是 Web UI，/viewer/ 是切片结果预览（可单独打开）
-_web_dir = Path("/app/web")
-_viewer_dir = Path("/app/viewer")
+_web_dir = Path(__file__).resolve().parents[1] / "web"
+_viewer_dir = Path(__file__).resolve().parents[1] / "viewer"
 if _viewer_dir.is_dir():
     app.mount("/viewer", StaticFiles(directory=str(_viewer_dir), html=True), name="viewer")
 if _web_dir.is_dir():

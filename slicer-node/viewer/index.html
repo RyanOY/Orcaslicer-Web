@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Voron · 预览</title>
+<title>Orca Web · 切片预览</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23242424'/%3E%3Cpath d='M8 22h16M8 16h16M8 10h16' stroke='%23ff7d38' stroke-width='3'/%3E%3C/svg%3E">
 <style>
   :root {
@@ -133,6 +133,9 @@
     text-align: center; color: var(--dim); font-size: 12px; line-height: 1.8;
     z-index: 20; pointer-events: none;
   }
+  #hint {top:auto; bottom:48px; transform:translateX(-50%); width:max-content;max-width:85vw;
+          color:white; background:#191d24df; border-radius:8px; padding:4px 9px}
+  #hint:empty {display:none}
   #hint input { pointer-events: auto; }
   #toast {
     position: fixed; left: 50%; bottom: 52px; transform: translateX(-50%);
@@ -196,6 +199,8 @@
 <div id="hint">等待任务…</div>
 <div id="toast"></div>
 
+<script src="pages.js?v=0133"></script>
+<script src="shell.js?v=0133"></script>
 <script>
 "use strict";
 
@@ -281,17 +286,16 @@ const SCHEMES = [
 ];
 
 const cv = document.getElementById("gl");
-/* preserveDrawingBuffer 默认关闭（省显存、合成更快）。
-   加 ?capture=1 打开它，专门给自动化测试用 —— 否则 headless 下
-   readPixels / screenshot / toDataURL 只能读回全黑，无法验证渲染结果
-   （踩过：draw call 明明发生了 482 次，读回来还是黑的）。 */
-const CAPTURE = /(?:^|[?&])capture=1(?:&|$)/.test(location.search);
+// Preserve colour and depth while batches arrive. Keep mobile framebuffers small.
+const mobile = matchMedia("(max-width:780px)").matches || /Android/i.test(navigator.userAgent)
+  || (navigator.deviceMemory && navigator.deviceMemory <= 4);
+const diagnostics = new URLSearchParams(location.search).get("diag") === "1";
 /* 强制走旧圆管路径（?nobox=1）：立体盒在某些设备上若出问题，
    这个开关能立刻验证是不是几何路径的锅，不必改代码重发版。 */
 const NO_BOX = /(?:^|[?&])nobox=1(?:&|$)/.test(location.search);
-const gl = cv.getContext("webgl2", { antialias: true, alpha: false,
+const gl = cv.getContext("webgl2", { antialias: !mobile, alpha: false,
   depth: true, powerPreference: "high-performance",
-  preserveDrawingBuffer: CAPTURE });
+  preserveDrawingBuffer: true });
 const hintEl = document.getElementById("hint");
 try { window.__glver = gl.getParameter(gl.VERSION); } catch (e) { window.__glver = "?"; }
 
@@ -447,11 +451,15 @@ bool type_hidden(float t) {
   return i >= 0 && i < 31 && ((uHiddenMask >> i) & 1) == 1;
 }
 
+vec4 row_color(int row) {
+  int w = textureSize(uRowColor, 0).x;
+  return texelFetch(uRowColor, ivec2(row % w, row / w), 0);
+}
 vec3 seg_color_full(float t, float attr, float vact, float aeff, float z) {
   if (uColorMode == 4) {
     // 段纹理里只存 attr 行号；行号 -> tool 放在颜色纹理的 alpha 通道。
     int row = int(attr + 0.5);
-    int tool = int(texelFetch(uRowColor, ivec2(row, 0), 0).a * 255.0 + 0.5);
+    int tool = int(row_color(row).a * 255.0 + 0.5);
     bool inEffect = tool >= 0 && tool < 31 && ((uEffectMask >> tool) & 1) != 0;
     if (inEffect && uEffectCount > 0) {
       if (uEffectGradient != 0) {
@@ -474,9 +482,9 @@ vec3 seg_color_full(float t, float attr, float vact, float aeff, float z) {
     float v = (uColorMode == 2) ? vact * 0.01 : aeff;
     float k = (v - uVRange.x) / max(uVRange.y - uVRange.x, 1e-3);
     int row = int(clamp(k, 0.0, 1.0) * float(uRowCount - 1) + 0.5);
-    return texelFetch(uRowColor, ivec2(row, 0), 0).rgb;
+    return row_color(row).rgb;
   }
-  if (uColorMode == 1) return texelFetch(uRowColor, ivec2(int(attr + 0.5), 0), 0).rgb;
+  if (uColorMode == 1) return row_color(int(attr + 0.5)).rgb;
   return uColors[int(t + 0.5)];
 }
 vec3 seg_color_vals(float t, float attr, float vact, float aeff) { return seg_color_full(t, attr, vact, aeff, aZ); }
@@ -683,6 +691,10 @@ const VS_BOX2 = GLSL_HEAD + `
    所以最可能就是「in uint + vertexAttribIPointer」这个组合 ——
    部分移动 GPU / 驱动对整数顶点属性的支持有坑。
    换成 float 属性再 int() 截断，语义完全一样，兼容性好得多。 */
+#ifdef PAGED
+in float aHeight;
+in float aAngle;
+#endif
 in float aVertexId;                      // 0..7 角点下标（float 传输）
 uniform sampler2D uSegTex;               // 每段 3 texel 的实例数据
 uniform int uTexW;                       // 纹理宽度（texel）
@@ -717,6 +729,15 @@ vec4 texelAt(int texelIdx) {
 
 void main() {
   int vid = int(aVertexId + 0.5);          // float → int（四舍五入）
+#ifdef PAGED
+  vec3 pos_a = vec3(aStart, aZ);
+  vec3 pos_b = vec3(aEnd, aZ);
+  float hw = 0.5 * (uAreaOn > 0.5 ? clamp(aArea*uAreaStep/aHeight,0.05,4.0) : 0.45);
+  float ty = aType;
+  float hh = 0.5 * max(aHeight,0.02);
+  float ang = aAngle;
+  vec3 t2 = vec3(aAttr,aVact,aAeff);
+#else
   /* 每段占 3 个连续 texel。以前这里的 texAt() 会把参数当「段号」再乘 3，
      于是 texAt(base+1) 取到的是**下一段的第一个 texel**（不是本段第 2 个），
      t1/t2 全部错位 —— 表现为越往上数据越乱、顶层盒子畸形、线宽忽粗忽细。
@@ -733,7 +754,8 @@ void main() {
   float hw = 0.5 * t1.z;
   float ty = t1.w;
   float hh = 0.5 * max(t0.w, 0.02);      // 半高 = 层高 / 2
-  float ang = t2.w;                      // 拐角角度（0 = 无拐角）
+  float ang = t2.w;
+#endif
 
   float fade = layer_fade(pos_a.z);
   if (fade <= 0.0 || type_hidden(ty)) {
@@ -816,8 +838,8 @@ void main() {
   pos.z -= hh;
 
   vWpos = pos;
-  vZbot = pos_a.z - t0.w;
-  vZtop = t0.z;
+  vZbot = pos_a.z - 2.0 * hh;
+  vZtop = pos_a.z;
   gl_Position = uVP * vec4(pos, 1.0);
 
   /* 法线：官方是 normalize(pos - endpoint_pos)，用**所在端点**做原点，
@@ -995,7 +1017,7 @@ const UN_NAMES = ["uVP", "uViewport", "uProj", "uLayerH", "uAreaOn", "uAreaStep"
   "uGloss", "uSegTex", "uTexW", "uBoxH", "uFirstSeg",
   "uNormOrigin", "uNormSpan"];
 const AT_NAMES = ["corner", "tube", "start", "end", "z", "type", "area", "attr",
-                  "vact", "aeff", "nbP", "nbN", "rib", "hw", "nbrt", "vertexId"];
+                  "vact", "aeff", "nbP", "nbN", "rib", "hw", "nbrt", "vertexId", "height", "angle"];
 
 function makeProg(vsSrc, fsSrc) {
   const p = gl.createProgram();
@@ -1042,6 +1064,7 @@ try {
   console.warn("折线着色器编译失败，退回逐段四边形：", e && e.message);
 }
 /* 纹理版立体盒：编译失败就退回原来的圆管，不让预览白屏 */
+let progPage = null, renderPages = null;
 let progBox2 = null;
 try {
   progBox2 = makeProg(VS_BOX2, FS_BOX2);
@@ -1470,7 +1493,9 @@ function buildRowColorTex() {
   const sch = SCHEMES[scheme];
   const cont = sch && (sch.kind === "vact" || sch.kind === "aeff");
   const n = cont ? 256 : Math.max(1, tbl.length);
-  const data = new Uint8Array(n * 4);
+  const width = Math.min(n, gl.getParameter(gl.MAX_TEXTURE_SIZE));
+  const height = Math.ceil(n / width);
+  const data = new Uint8Array(width * height * 4);
   if (cont) {
     // 连续量：整条渐变表，着色时按数值查行（比逐段查表省掉一张大表）
     for (let i = 0; i < n; i++) {
@@ -1493,7 +1518,7 @@ function buildRowColorTex() {
   if (!rowTex) rowTex = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, rowTex);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, n, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -1503,6 +1528,10 @@ function buildRowColorTex() {
 
 /* ---------------------------------------------------------------- 状态 */
 let index = null, jobId = null;
+let rotating = false, drawShell = null, shellController = null;
+addEventListener("pagehide", e => {
+  if (!e.persisted) shellController?.abort();
+});
 /* 交互中降质量的状态标志。必须在这里（顶层、draw 之前）声明：
    以前写在文件末尾的 pointer 事件段里，draw() 在首帧就会读到它 ——
    `let` 有暂时性死区，声明没执行到时读到会抛 ReferenceError，
@@ -1544,6 +1573,8 @@ let layoutInterleaved = true;
 /* ---------------------------------------------------------------- 尺寸 */
 function resize() {
   const w = cv.clientWidth, h = cv.clientHeight;
+  if (renderPages) dpr = Math.min(devicePixelRatio || 1, mobile ? 1.5 : 2,
+    Math.sqrt((mobile ? 1200000 : 3600000) / Math.max(1,w*h)));
   if (cv.width !== Math.floor(w * dpr) || cv.height !== Math.floor(h * dpr)) {
     cv.width = Math.max(1, Math.floor(w * dpr));
     cv.height = Math.max(1, Math.floor(h * dpr));
@@ -1591,9 +1622,19 @@ function buildPlate(b) {
   gl.bufferData(gl.ARRAY_BUFFER, typ, gl.STATIC_DRAW);
   plate.gridBuf = pb; plate.gridTypeBuf = tb; plate.gridN = n;
 
-  cam.target = [cx, cy, (b[2] + b[5]) / 2];
-  const diag = Math.hypot(b[3] - b[0], b[4] - b[1], b[5] - b[2]);
-  cam.dist = Math.max(diag * 1.85, 75);
+  fitCamera(b);
+}
+
+function fitCamera(b) {
+  cam.target = [(b[0]+b[3])/2, (b[1]+b[4])/2, (b[2]+b[5])/2];
+  // Allow every azimuth on a portrait phone. A horizontal bounding circle
+  // encloses the footprint. The top or bottom can be half a height closer.
+  const xy = Math.hypot(b[3]-b[0], b[4]-b[1]);
+  const height = b[5]-b[2];
+  const aspect = (cv.clientWidth || 1) / (cv.clientHeight || 1);
+  const halfAngle = Math.atan(Math.tan(FOVY/2) * aspect);
+  const horizontal = (xy / Math.sin(halfAngle) + height) * .54;
+  cam.dist = Math.max(75, Math.hypot(xy,height)*1.85, horizontal);
 }
 
 /* ---------------------------------------------------------------- 载入 */
@@ -1644,13 +1685,8 @@ async function loadJob(id) {
   buildRowColorTex();
   fillSchemeSelect();
   buildPlate(index.bbox);
-  /* 默认停在**最底层**（第 1 层），不是最顶层。
-     以前是 layer_count-1 = 最顶层，而单层模式只画当前层 + 下面 2 层 ——
-     顶层往往只剩百来个段（实测 240 层的模型：顶层 111 段、底层 1050 段，
-     且顶层在桥接/顶面收尾，面积很小），叠在一起几乎看不见，
-     用户看到的就是「加载完变成空的」。
-     停在底层能立刻看到完整的截面轮廓，也符合「从下往上看打印」的直觉。 */
-  cur = 0;
+  const start = parseInt(new URLSearchParams(location.search).get("layer"),10);
+  cur = start >= 0 && start < index.layers.length ? start : Math.max(0,index.layers.findIndex(l=>l.count));
   buildLegend();
   buildSlider();
   document.getElementById("title").textContent =
@@ -1658,7 +1694,28 @@ async function loadJob(id) {
     (index.totals ? ` · ${fmtDur(index.totals.time_s)} · ${index.totals.grams} g` : "");
   updateHud();
   requestDraw();
-  await loadBin();
+  if (index.paging && (mobile || segs > 65536)) {
+    if (!layoutInterleaved) scene.stride = 20; // legacy pages repacked on the NAS
+    try {
+      progPage = makeProg(VS_BOX2.replace("#version 300 es", "#version 300 es\n#define PAGED"), FS_BOX2);
+    } catch (err) {
+      console.warn("立体盒不可用，使用兼容渲染",err);
+      window.__forceNoBox = true;
+    }
+    renderPages = createPageRenderer();
+    requestDraw();
+  } else await loadBin();
+  if (index.paging?.shell && typeof loadRotationShell === "function") {
+    shellController?.abort();
+    const control = shellController = new AbortController();
+    loadRotationShell(id, index.paging.revision, control.signal).then(draw => {
+      if (control.signal.aborted) return;
+      drawShell = draw;
+      if (rotating && drawShell) requestDraw();
+    }).catch(err => {
+      if (!control.signal.aborted) console.warn("旋转时继续使用走线预览", err);
+    });
+  }
 }
 
 /* 流式拉整份 segments.bin：边下边画，最后一块到齐就是一次 draw call */
@@ -1734,16 +1791,10 @@ async function loadBin() {
   if (off >= total) {
     hintEl.textContent = "";
     window.__ready = true;
-    /* ?diag=1：把渲染关键状态写到页面右上角。内嵌 WebView（如飞牛OS
-       的应用内浏览器）开不了开发者工具，这是唯一能让用户自己读出
-       出错原因的方式。 */
-    /* 延后一点再出诊断面板：showDiag 读的是 __stats（由 draw() 写），
-       而 buildSegTex 刚跑完，第一帧可能还没落到 stats 上 ——
-       否则会把「立体盒路径: 否」这种中间态误读出来。 */
-    if (/(?:^|[?&])diag=1(?:&|$)/.test(location.search)) setTimeout(showDiag, 1200);
-    /* 无条件上报一次渲染诊断：内嵌 WebView 既开不了控制台、也没法手动
-       改地址，这是唯一能自动拿到现场状态的办法。服务端会落盘并打日志。 */
-    setTimeout(reportDiag, 1500);
+    if (diagnostics) {
+      setTimeout(showDiag, 1200);
+      setTimeout(reportDiag, 1500);
+    }
     /* 数据到齐后建一次立体盒用的段纹理（RGBA32F，每段 3 texel）。
        失败也不影响旧路径：drawToolpaths 里 segTex 为空会退回圆管。 */
     const tBuild = performance.now();
@@ -2464,7 +2515,12 @@ function bindSeg(pr, b0, join) {
     }
   }
   gl.bindBuffer(gl.ARRAY_BUFFER, scene.zgl);
-  setAttr(A.z, 1, gl.FLOAT, 4, (b0 / st) * 4);
+  if (renderPages) {
+    const off = (b0 / st) * 12;
+    setAttr(A.z, 1, gl.FLOAT, 12, off);
+    setAttr(A.height, 1, gl.FLOAT, 12, off+4);
+    setAttr(A.angle, 1, gl.FLOAT, 12, off+8);
+  } else setAttr(A.z, 1, gl.FLOAT, 4, (b0 / st) * 4);
   /* 拐点角点偏移（mm）：CPU 侧按坐标把段首尾接起来算好，同一个拐点只算
      一次、两侧写同一组数，存在 scene.nbBuf（每段 8 个 float）。
      上不了就退回方头端帽。 */
@@ -2567,6 +2623,10 @@ function drawPlate(vp, proj) {
   if (A.z !== undefined) { gl.disableVertexAttribArray(A.z); gl.vertexAttrib1f(A.z, 0); }
   if (A.area !== undefined) { gl.disableVertexAttribArray(A.area); gl.vertexAttrib1f(A.area, 45); }
   if (A.attr !== undefined) { gl.disableVertexAttribArray(A.attr); gl.vertexAttrib1f(A.attr, 0); }
+  for (const loc of [A.vact, A.aeff]) if (loc !== undefined) {
+    gl.disableVertexAttribArray(loc);
+    gl.vertexAttrib1f(loc, 0);
+  }
   gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, plate.gridN);
 }
 
@@ -2596,15 +2656,13 @@ function visibleByteRange() {
 
 function drawToolpaths(vp, proj, eye, h) {
   if (!scene.glbuf || !scene.ranges.length) return;
-  const [loB, hiB] = visibleByteRange();
+  const [loB, hiB] = renderPages ? [0,Infinity] : visibleByteRange();
   let verts = 0, draws = 0;
 
-  /* ---- 官方立体盒（默认路径）----
-     实例数据走 RGBA32F 纹理，顶点属性只有角点下标，和 bindSeg() 的实例属性
-     完全隔离 —— 这是上一版立体盒「画面全空」的根因修法。
-     只有纹理建好时才走这里，否则退回下面的圆管。 */
-  if (progBox2 && segTex && !NO_BOX && !window.__forceNoBox) {
-    const pr = progBox2;
+  // Mobile pages bind attributes directly. Small desktop jobs use a texture.
+  const box = renderPages ? progPage : (segTex && progBox2);
+  if (box && !NO_BOX && !window.__forceNoBox) {
+    const pr = box;
     setCommon(pr, vp, proj, h);
     const f = [cam.target[0] - eye[0], cam.target[1] - eye[1], cam.target[2] - eye[2]];
     const fl = Math.hypot(f[0], f[1], f[2]) || 1;
@@ -2637,7 +2695,8 @@ function drawToolpaths(vp, proj, eye, h) {
       const first = Math.floor(b0 / scene.stride);
       const total = Math.floor((b1 - b0) / scene.stride);
       if (total <= 0) continue;
-      if (pr.u.uFirstSeg) gl.uniform1i(pr.u.uFirstSeg, first);
+      if (renderPages) bindSeg(pr,b0,false);
+      else if (pr.u.uFirstSeg) gl.uniform1i(pr.u.uFirstSeg, first);
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 24, total);
       verts += 24 * total; draws++;
     }
@@ -2650,7 +2709,7 @@ function drawToolpaths(vp, proj, eye, h) {
        段数太多（整模型一览）时退回实例化四边形，那条路径只为省内存。 */
     const ppm = proj / Math.max(cam.dist, 1e-3);
     const vis = visibleSegs();
-    if (progRibbon && vis > 0 && vis <= RIBBON_SEG_BUDGET && drawRibbons(vp, proj, h, ppm)) {
+    if (!renderPages && progRibbon && vis > 0 && vis <= RIBBON_SEG_BUDGET && drawRibbons(vp, proj, h, ppm)) {
       verts += ribbonN; draws++;
     } else {
       const pr = progFlat;
@@ -2658,8 +2717,6 @@ function drawToolpaths(vp, proj, eye, h) {
       bindCorner(pr);
       const join = joinOn;
       U.f1(pr.u.uJoin, join ? 1 : 0);
-      /* 交互期间同样画全量 —— 见 markInteract() 的说明：
-         降采样反而更慢（draw call 涨到 128）且导致「走线缺失」。 */
       for (const [rb0, rb1] of scene.ranges) {
         const b0 = Math.max(rb0, loB), b1 = Math.min(rb1, hiB);
         const total = Math.floor((b1 - b0) / scene.stride);
@@ -2859,8 +2916,20 @@ function draw() {
   gl.disable(gl.BLEND);
 
   const projPx = (cv.height / 2) / Math.tan(FOVY / 2);
+  if (rotating && drawShell) {
+    if (renderPages) renderPages.suspend();
+    hintEl.textContent = "";
+    drawShell(vp, eye, index.layers[cur]?.z || 0, mode);
+    return;
+  }
   const wpx = (projPx / Math.max(cam.dist, 1e-3)) * LINE_MM;
-  if (!scene.glbuf) { requestDraw(); return; }
+  if (renderPages) {
+    tier = "flat";
+    joinOn = false;
+    renderPages(vp,projPx,eye,layerHeight(cur));
+    return;
+  }
+  if (!scene.glbuf) return;
   pickTier(wpx);
   /* 拐点斜接只在「线够粗、段数够少」时开：细线时那点角度差根本看不见，
      全模型一览几十万段时少读 4 个邻接属性更划算。 */
@@ -2881,7 +2950,7 @@ function draw() {
      还没提交合成」时才能读到真实内容。preserveDrawingBuffer=false 时，
      任何延后读取（setTimeout / 上报时）都只能拿到清空后的全黑 ——
      这正是之前 ink 一直报 0 的原因，与画面是否正常无关。 */
-  try {
+  if (diagnostics) try {
     /* 全画布扫描，分别统计三个指标（之前只读左下角 64x64，那里是网格
        地板，打满 4096 会误判成「画面有内容」）：
          inkPct  整幅画面的非背景像素占比
@@ -2953,6 +3022,7 @@ let drawnLayerCount = 0;
 
 function updateHud() {
   if (!index) return;
+  document.documentElement.dataset.layer = cur;
   const ly = index.layers[cur] || {};
   document.getElementById("bLayer").textContent = `${cur + 1} / ${index.layer_count}`;
   document.getElementById("bZ").textContent = (+ly.z).toFixed(2) + " mm";
@@ -3115,7 +3185,8 @@ function sliderScrub(clientY) {
 }
 function setLayer(i) {
   cur = i;
-  updateHud(); renderSlider(); requestDraw();
+  updateHud(); renderSlider();
+  if (!renderPages || mode !== "all") requestDraw();
 }
 
 let lsDrag = false;
@@ -3129,34 +3200,30 @@ addEventListener("resize", () => { buildSlider(); requestDraw(); });
 let pointers = new Map();
 let gesture = null;
 
-/* 交互中降质量 —— 已废弃。
-
-   原本的设想是「拖动时把几何降到 1/3，松手立刻恢复」，但实测这个想法
-   是错的：降采样要把区间切成 128 块分别 draw，draw call 从 1 涨到 128，
-   实测帧耗时反而比画全量更高（全量 1017 万顶点 0.5ms vs 降采样后
-   341 万顶点 1.85ms）。更糟的是旋转过程中用户看到的就是缺了 2/3 的
-   画面，被正确地反馈成「走线缺失」。
-
-   SimplyPrint 的预览同样是「浏览器侧解析 gcode、按层构建几何」，
-   靠的是按需渲染层范围，而不是靠少画线段。所以这里改成永远画全量，
-   交互期间也不再动 interacting —— 只保留它给帧耗时采样用。 */
-const INTERACT_STRIDE = 1;
-function markInteract() {
-  /* 不再降采样：把 interacting 当作「用户正在操作」的信号，
-     只用于帧间隔采样和防误降级，不影响绘制内容。 */
-  interacting = true;
+// Only a changing orbit gets the shell. Tapping, scrubbing layers, panning
+// and pinch zoom keep actual toolpaths. A stationary finger counts as idle.
+function endOrbit() {
   clearTimeout(interactTimer);
-  interactTimer = setTimeout(() => {
-    if (pointers.size > 0) return;
-    interacting = false;
-  }, 140);
+  interacting = false;
+  if (!rotating) return;
+  rotating = false;
+  ribbonKey = "";
+  requestDraw();
+}
+
+function orbit(dx, dy) {
+  cam.az -= dx * 0.0075;
+  cam.el = Math.max(-1.5, Math.min(1.5, cam.el + dy * 0.0075));
+  rotating = interacting = true;
+  clearTimeout(interactTimer);
+  interactTimer = setTimeout(endOrbit, 160);
 }
 
 cv.addEventListener("pointerdown", e => {
   try { cv.setPointerCapture(e.pointerId); } catch (err) { /* 合成事件/部分环境不支持 */ }
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
   gesture = null;
-  markInteract();
+  if (pointers.size > 1) endOrbit();
   if (pointers.size === 2) {
     const [a, b] = [...pointers.values()];
     gesture = { d: Math.hypot(a.x - b.x, a.y - b.y), cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2 };
@@ -3168,51 +3235,38 @@ cv.addEventListener("pointermove", e => {
   const dx = e.clientX - p.x, dy = e.clientY - p.y;
   p.x = e.clientX; p.y = e.clientY;
 
+  if (!dx && !dy) return;
   if (pointers.size === 2) {
     const [a, b] = [...pointers.values()];
     const d = Math.hypot(a.x - b.x, a.y - b.y);
     const cx = (a.x + b.x) / 2, cy = (a.y + b.y) / 2;
-    let zooming = false;
     if (gesture) {
       const ratio = gesture.d / Math.max(d, 1);
-      /* 双指手势里「缩放」和「平移/旋转」必须区别对待：
-         缩放时绝对不能降采样 —— 用户挤近就是为了看走线细节，
-         少画 2/3 直接表现为「走线缺失」。只有纯平移才降。 */
-      zooming = Math.abs(Math.log(Math.max(ratio, 1e-6))) > 0.004;
       cam.dist = Math.max(minCamDist(), cam.dist * Math.max(0.5, Math.min(2, ratio)));
       pan(cx - gesture.cx, cy - gesture.cy);
+      ribbonKey = "";
     }
     gesture = { d, cx, cy };
-    if (zooming) {
-      /* 缩放中保持完整质量：撤掉降采样标记，并让 ribbon 立刻按新缩放重建 */
-      interacting = false;
-      clearTimeout(interactTimer);
-      ribbonKey = "";
-    } else {
-      markInteract();
-    }
-  } else {
-    if (e.shiftKey || e.buttons === 2 || e.button === 2) pan(dx, dy);
-    else {
-      cam.az -= dx * 0.0075;
-      cam.el = Math.max(-1.5, Math.min(1.5, cam.el + dy * 0.0075));
-    }
-    markInteract();
-  }
+  } else if (pointers.size !== 1) return;
+  else if (e.shiftKey || e.buttons === 2 || e.button === 2) {
+    endOrbit();
+    pan(dx, dy);
+  } else orbit(dx, dy);
   requestDraw();
 });
 const endPtr = e => {
-  pointers.delete(e.pointerId);
-  if (pointers.size < 2) gesture = null;
-  if (pointers.size === 0) {
-    interacting = false;
-    clearTimeout(interactTimer);
-    ribbonKey = "";
-    requestDraw();
-  }
+  if (!pointers.delete(e.pointerId)) return;
+  gesture = null;
+  endOrbit();
 };
 cv.addEventListener("pointerup", endPtr);
 cv.addEventListener("pointercancel", endPtr);
+cv.addEventListener("lostpointercapture", endPtr);
+addEventListener("blur", () => {
+  pointers.clear();
+  gesture = null;
+  endOrbit();
+});
 cv.addEventListener("contextmenu", e => e.preventDefault());
 
 function pan(dx, dy) {
@@ -3235,8 +3289,7 @@ cv.addEventListener("wheel", e => {
     Math.min(cam.dist * (1 + Math.sign(e.deltaY) * 0.12), 4000));
   /* 滚轮/触控板缩放同样不降采样：缩放要看细节，必须完整走线。
      ribbonKey 清掉，让几何按新缩放重建（不重建会沿用旧缩放下的合并力度）。 */
-  interacting = false;
-  clearTimeout(interactTimer);
+  endOrbit();
   ribbonKey = "";
   requestDraw();
 }, { passive: false });
@@ -3252,10 +3305,10 @@ document.querySelectorAll("[data-mode]").forEach(b => {
 });
 
 cv.addEventListener("dblclick", () => {
+  if (!index?.bbox) return;
+  endOrbit();
   cam.az = -0.9; cam.el = 0.62;
-  const b = index.bbox;
-  cam.target = [(b[0] + b[3]) / 2, (b[1] + b[4]) / 2, (b[2] + b[5]) / 2];
-  cam.dist = Math.hypot(b[3] - b[0], b[4] - b[1], b[5] - b[2]) * 1.85;
+  fitCamera(index.bbox);
   requestDraw();
 });
 
@@ -3329,6 +3382,10 @@ playBtn.addEventListener("click", () => {
     if (cur >= index.layer_count - 1) setLayer(0);
     const step = () => {
       if (!playing) return;
+      if (renderPages && !window.__ready && mode === "single") {
+        playTimer = setTimeout(step, 40);
+        return;
+      }
       if (cur >= index.layer_count - 1) { playing = false; playBtn.textContent = "▶"; playBtn.classList.remove("on"); return; }
       // 按层耗时走：慢层停久一点，但封顶 120ms
       setLayer(cur + 1);
