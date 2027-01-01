@@ -27,6 +27,63 @@ def count_paths(frame):
     }""")
 
 
+def check_orbit(frame):
+    frame.wait_for_function("typeof drawShell==='function'")
+    # Drive real pointer handlers, then sample the canvas on the next frame,
+    # before the idle timer can switch back to full toolpaths.
+    stats = frame.evaluate("""async () => {
+        window.touch = (type,x,id=41) => cv.dispatchEvent(new PointerEvent(type, {
+            pointerId:id, clientX:x, clientY:180, pointerType:"touch", buttons:1
+        }));
+        const before = __pages.requested;
+        touch("pointerdown",120);
+        for (const x of [140,155,184]) {
+            touch("pointermove",x);
+            await new Promise(requestAnimationFrame);
+            if (__stats.tier!=="shell" || __pages.requested!==before) throw Error("orbit fallback");
+        }
+        const pixels = new Uint8Array(cv.width*cv.height*4);
+        gl.readPixels(0,0,cv.width,cv.height,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+        let blue = 0;
+        for (let i=0;i<pixels.length;i+=4)
+            if (pixels[i+2] > pixels[i]+22) blue++;
+        for (let y=0; y<cv.height; y++) {
+            for (const x of [0,cv.width-1]) {
+                const i = 4*(y*cv.width+x);
+                if (pixels[i+2] > pixels[i]+22) throw Error("clipped portrait shell");
+            }
+        }
+        return {...__stats, blue, error:gl.getError()};
+    }""")
+    print("Rotation", stats)
+    assert stats["error"] == 0 and stats["blue"] > 300
+    assert 0 < stats["triangles"] <= 24576
+    # Holding still restores the exact layer before the finger lifts.
+    frame.wait_for_function("!rotating && __pages.complete && __stats.tier==='paged'")
+    assert frame.evaluate("cur===608 && mode==='single' && __pages.drawn===3072")
+    assert count_paths(frame) > 100
+    for stop in ("pointerup", "pointercancel", "lostpointercapture"):
+        frame.evaluate("""async stop=>{
+            touch('pointerdown',184);
+            touch('pointermove',134);
+            await new Promise(requestAnimationFrame);
+            if (__stats.tier !== 'shell') throw Error("no rotation shell");
+            touch(stop,134);
+            if (rotating) throw Error("stuck in shell");
+        }""", stop)
+        frame.wait_for_function("__stats.tier==='paged' && __pages.complete")
+    frame.evaluate("""async () => {
+        touch("pointerdown",80);
+        touch("pointermove",110);
+        touch("pointerdown",200,42);
+        touch("pointermove",240,42);
+        await new Promise(requestAnimationFrame);
+        if (rotating || __stats.tier==='shell') throw Error("shell during zoom");
+        touch("pointerup",240,42);
+        touch("pointerup",110);
+    }""")
+
+
 def run(folder):
     os.environ.update(SLICER_DATA_DIR=str(folder), SLICER_MODEL_DIRS="",
                       SLICER_PROFILE_DIR=str(Path("profiles").resolve()))
@@ -107,8 +164,16 @@ def run(folder):
             frame.wait_for_function("__stats.boxPath && __pages.complete")
             frame.evaluate("setLayer(608)")
             frame.wait_for_function("__pages.complete && __pages.drawn===3072")
+            check_orbit(frame)
             frame.evaluate("document.querySelector('[data-mode=all]').click()")
             frame.wait_for_function("!__pages.complete && __pages.drawn > 0")
+            frame.evaluate("""async () => {
+                touch('pointerdown',100);
+                touch('pointermove',170);
+                await new Promise(requestAnimationFrame);
+                if (__stats.tier!=='shell' || __pages.complete) throw Error("did not suspend refinement");
+                touch('pointerup',170);
+            }""")
             frame.evaluate("document.querySelector('[data-mode=single]').click(); setLayer(0)")
             frame.wait_for_function("__pages.complete && __pages.drawn===1024")
             frame.evaluate("document.querySelector('[data-mode=all]').click()")

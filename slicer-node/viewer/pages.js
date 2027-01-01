@@ -168,19 +168,22 @@ function createPageRenderer() {
     start().catch(fail);
   }
 
-  cv.addEventListener("webglcontextlost", e => {
-    e.preventDefault();
+  render.suspend = () => {
     epoch++;
     clearTimeout(timer);
     inflight?.controller.abort();
+    inflight = null;
+    stats.complete = window.__ready = false;
+  };
+  cv.addEventListener("webglcontextlost", e => {
+    e.preventDefault();
+    render.suspend();
     hintEl.textContent = "正在恢复 3D 预览…";
   });
   cv.addEventListener("webglcontextrestored", () => location.reload());
   addEventListener("pagehide", e => {
     if (e.persisted) return;
-    epoch++;
-    clearTimeout(timer);
-    inflight?.controller.abort();
+    render.suspend();
     for (const p of [...pool.values(),overview]) if (p) {
       gl.deleteBuffer(p.segments);
       gl.deleteBuffer(p.extra);

@@ -125,6 +125,8 @@ multipart：`file`、`machine`、`process`、`filament?`（单个）、`override
 | GET | `/jobs/{id}/gcode` | 下载 gcode |
 | GET | `/jobs/{id}/log` | `{log: "尾部 20000 字符"}` |
 | GET | `/jobs/{id}/preview` | 层索引（见下），>1 KB 时 gzip，`max-age=3600` |
+| GET | `/jobs/{id}/preview/shell?revision=…` | 旋转用低精度外壳。小端序 float32 原点 XYZ 和跨度 XYZ，随后每个三角面为三个归一化 uint16 XYZ 顶点。无几何时返回 204 |
+| GET | `/jobs/{id}/preview/page?number=0&revision=…` | 分页走线，页号从 0 起，-1 为概览。两接口均用预览索引的 `paging.revision`，版本不符返回 409 |
 | GET | `/jobs/{id}/preview/bin` | 整个二进制流，支持 `Range`，`max-age=86400` |
 | GET | `/jobs/{id}/preview/{layer}?types=0,3` | 单层二进制；响应头带 `X-Segments`、`X-Z` |
 | POST | `/jobs/{id}/preview` | 手动（重）建预览 |

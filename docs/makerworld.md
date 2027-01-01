@@ -1,4 +1,4 @@
-# 在 Android 上打印 MakerWorld 工程 · v0.13.2
+# 在 Android 上打印 MakerWorld 工程 · v0.13.3
 
 使用 H3C 0.4 mm、AMS 3H 和带混色支持的 OrcaSlicer 2.6 H3C 分支。打印机连接与挂载方式见 [局域网设置](h3c-bambu.md)。仓库不含专用切片器。
 
@@ -10,22 +10,28 @@
 
 ## 手机预览与连接状态
 
+单指或鼠标左键拖动模型时，3D 视图显示半透明三角网格。单层和累积模式中的橙线标出当前层。松手或停止移动约 160 毫秒后恢复走线，保留视角、层号和着色方式。双指缩放、平移时仍看走线。双击可复位取景。
+
+[查看旋转时的画布截图（模拟曲面模型）](rotation-shell.png)
+
+外壳根据已切片的盘按高度抽取轮廓重建，最多 24,576 个三角面，顶点数据最多 432 KiB。细小孔洞、薄壁和支撑可能简化或省略。核对成品时以停止旋转后的完整走线为准。外壳还在加载或没有可用轮廓时继续使用走线预览。
+
 每页最多 32,768 段，3D 最多复用四页详细数据和一页概览。走线 GPU 缓冲区上限为 v6 的 5 MiB 或 v7 的 5.625 MiB。画布、深度缓冲、索引、浏览器缓存和其他页面另占内存。单层很密时，二维预览也会分批绘制。
 
 「测试连接」显示能否收到打印机响应。拓竹返回的 `gcode_state=FAILED` 表示设备上报打印任务失败，连接本身可以正常。请在启动前核对机器状态。
 
 ## 已运行旧版的飞牛 NAS
 
-保留原 compose 中所有数据卷和专用切片器挂载。在原项目的 slicer-node 目录更新代码后，若旧镜像仍在本机，可增量构建。先确认没有进行中的任务。前端与后端需要一起更新，下方以已有 0.13.1 镜像为例。如果本地是 0.12.0，按实际镜像标签替换 `BASE`。
+保留原 compose 中所有数据卷和专用切片器挂载。在原项目的 slicer-node 目录更新代码后，若旧镜像仍在本机，可增量构建。先确认没有进行中的任务。前端与后端需要一起更新，下方以已有 0.13.2 镜像为例。如果本地是其他版本，按实际镜像标签替换 `BASE`。
 
 ```sh
-docker build -f Dockerfile.delta --build-arg BASE=orca-slicer-node:0.13.1 -t orca-slicer-node:0.13.2 .
+docker build -f Dockerfile.delta --build-arg BASE=orca-slicer-node:0.13.2 -t orca-slicer-node:0.13.3 .
 docker compose up -d --no-build
 curl -fsS http://localhost:8039/health
 ```
 
-检查版本 0.13.2 和实际 Orca 版本。回退时把 compose 的镜像标签改回原版本，再执行 `docker compose up -d --no-build`。解压到新目录时尤其要注意相对路径会指向不同的数据目录。
+检查版本 0.13.3 和实际 Orca 版本。回退时把 compose 的镜像标签改回原版本，再执行 `docker compose up -d --no-build`。解压到新目录时尤其要注意相对路径会指向不同的数据目录。
 
 ## 验证
 
-在 slicer-node 下运行 `PYTHONPATH=. python -m unittest discover -s tests -p 'test_*.py'`。另有 `PYTHONPATH=. python tests/ui_makerworld.py` 和 `PYTHONPATH=. python tests/ui_preview_pages.py`，需要服务依赖、Playwright 和 Chromium。测试使用合成项目、模拟 CLI 输出和打印机，覆盖选第 2 盘、空盘重试、混色、工艺修改、翻层、取消启动、仅上传、连接状态、预览轮询、131 万段 3D 分页渲染及密集单层。上线前仍需用实际 MakerWorld 文件验证盘位置、区域混色、热端映射和 H3C 固件兼容性。
+在 slicer-node 下运行 `PYTHONPATH=. python -m unittest discover -s tests -p 'test_*.py'`。另有 `PYTHONPATH=. python tests/ui_makerworld.py` 和 `PYTHONPATH=. python tests/ui_preview_pages.py`，需要服务依赖、Playwright 和 Chromium。测试使用合成项目、模拟 CLI 输出和打印机，覆盖选第 2 盘、空盘重试、混色、工艺修改、翻层、取消启动、仅上传、连接状态、预览轮询、131 万段 3D 分页渲染、旋转与停止、双指缩放及密集单层。上线前仍需用实际 MakerWorld 文件验证盘位置、区域混色、热端映射和 H3C 固件兼容性。

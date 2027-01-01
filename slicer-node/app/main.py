@@ -23,7 +23,7 @@ from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFil
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import moonraker, project_process
+from . import moonraker, project_process, preview_shell
 from . import bambu
 from . import plate as plate_mod
 from . import models as model_mod
@@ -46,7 +46,7 @@ manager = JobManager(settings)
 schema = Schema(Path(__file__).parent / "schema" / "params.json")
 ledger = spools_mod.Ledger(Path(settings.data_dir) / "spools.json")
 VERSION = {"orca": None}
-APP_VERSION = "0.13.2"   # 与 FastAPI 的 version、/health 的 version 保持一致
+APP_VERSION = "0.13.3"   # 与 FastAPI 的 version、/health 的 version 保持一致
 _preview_cache: dict[str, dict] = {}
 
 
@@ -1311,7 +1311,7 @@ async def job_preview(job_id: str, request: Request):
     index["tool_colors"] = _job_tool_colors(job)
     if not job.preview_bin or not Path(job.preview_bin).is_file():
         raise HTTPException(409, "走线文件不存在，请重新生成预览")
-    index["paging"] = {"size": PREVIEW_PAGE, "run": PREVIEW_RUN,
+    index["paging"] = {"size": PREVIEW_PAGE, "run": PREVIEW_RUN, "shell": True,
                        "revision": str(Path(job.preview_bin).stat().st_mtime_ns)}
     index["effect"] = _job_effect(job)
     body = json.dumps(index, ensure_ascii=False, separators=(",", ":")).encode()
@@ -1358,18 +1358,33 @@ def _page_records(src, index, start, count):
     return bytes(parts)
 
 
-@app.get("/jobs/{job_id}/preview/page")
-def preview_page(job_id: str, number: int, revision: str):
+def _preview_path(job_id: str, revision: str) -> Path:
     job = manager.get(job_id)
     if not job or not job.preview_bin or not Path(job.preview_bin).is_file():
         raise HTTPException(404, "没有可用的预览")
+    path = Path(job.preview_bin)
+    if job.preview_status != "ready" or revision != str(path.stat().st_mtime_ns):
+        raise HTTPException(409, "预览已更新，请重新加载")
+    return path
+
+
+@app.get("/jobs/{job_id}/preview/shell")
+def preview_rotation_shell(job_id: str, revision: str):
+    path = _preview_path(job_id, revision)
+    data = preview_shell.build(path, _preview_index(job_id))
+    if not data:
+        return Response(status_code=204)
+    return Response(data, media_type="application/octet-stream",
+                    headers={"Cache-Control": "private, max-age=86400"})
+
+
+@app.get("/jobs/{job_id}/preview/page")
+def preview_page(job_id: str, number: int, revision: str):
+    path = _preview_path(job_id, revision)
     index = _preview_index(job_id)
     total = index["segment_count"]
     if number < -1 or number * PREVIEW_PAGE >= total or (number == -1 and total <= PREVIEW_PAGE):
         raise HTTPException(416, "预览页超出范围")
-    path = Path(job.preview_bin)
-    if job.preview_status != "ready" or revision != str(path.stat().st_mtime_ns):
-        raise HTTPException(409, "预览已更新，请重新加载")
     with path.open("rb") as src:
         if number == -1:
             # Temporary drag view. Full-detail pages replace it when motion stops.

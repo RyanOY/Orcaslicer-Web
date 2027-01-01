@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Voron · 预览</title>
+<title>Orca Web · 切片预览</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23242424'/%3E%3Cpath d='M8 22h16M8 16h16M8 10h16' stroke='%23ff7d38' stroke-width='3'/%3E%3C/svg%3E">
 <style>
   :root {
@@ -199,7 +199,8 @@
 <div id="hint">等待任务…</div>
 <div id="toast"></div>
 
-<script src="pages.js?v=0132"></script>
+<script src="pages.js?v=0133"></script>
+<script src="shell.js?v=0133"></script>
 <script>
 "use strict";
 
@@ -1527,6 +1528,10 @@ function buildRowColorTex() {
 
 /* ---------------------------------------------------------------- 状态 */
 let index = null, jobId = null;
+let rotating = false, drawShell = null, shellController = null;
+addEventListener("pagehide", e => {
+  if (!e.persisted) shellController?.abort();
+});
 /* 交互中降质量的状态标志。必须在这里（顶层、draw 之前）声明：
    以前写在文件末尾的 pointer 事件段里，draw() 在首帧就会读到它 ——
    `let` 有暂时性死区，声明没执行到时读到会抛 ReferenceError，
@@ -1617,9 +1622,19 @@ function buildPlate(b) {
   gl.bufferData(gl.ARRAY_BUFFER, typ, gl.STATIC_DRAW);
   plate.gridBuf = pb; plate.gridTypeBuf = tb; plate.gridN = n;
 
-  cam.target = [cx, cy, (b[2] + b[5]) / 2];
-  const diag = Math.hypot(b[3] - b[0], b[4] - b[1], b[5] - b[2]);
-  cam.dist = Math.max(diag * 1.85, 75);
+  fitCamera(b);
+}
+
+function fitCamera(b) {
+  cam.target = [(b[0]+b[3])/2, (b[1]+b[4])/2, (b[2]+b[5])/2];
+  // Allow every azimuth on a portrait phone. A horizontal bounding circle
+  // encloses the footprint. The top or bottom can be half a height closer.
+  const xy = Math.hypot(b[3]-b[0], b[4]-b[1]);
+  const height = b[5]-b[2];
+  const aspect = (cv.clientWidth || 1) / (cv.clientHeight || 1);
+  const halfAngle = Math.atan(Math.tan(FOVY/2) * aspect);
+  const horizontal = (xy / Math.sin(halfAngle) + height) * .54;
+  cam.dist = Math.max(75, Math.hypot(xy,height)*1.85, horizontal);
 }
 
 /* ---------------------------------------------------------------- 载入 */
@@ -1690,6 +1705,17 @@ async function loadJob(id) {
     renderPages = createPageRenderer();
     requestDraw();
   } else await loadBin();
+  if (index.paging?.shell && typeof loadRotationShell === "function") {
+    shellController?.abort();
+    const control = shellController = new AbortController();
+    loadRotationShell(id, index.paging.revision, control.signal).then(draw => {
+      if (control.signal.aborted) return;
+      drawShell = draw;
+      if (rotating && drawShell) requestDraw();
+    }).catch(err => {
+      if (!control.signal.aborted) console.warn("旋转时继续使用走线预览", err);
+    });
+  }
 }
 
 /* 流式拉整份 segments.bin：边下边画，最后一块到齐就是一次 draw call */
@@ -2691,8 +2717,6 @@ function drawToolpaths(vp, proj, eye, h) {
       bindCorner(pr);
       const join = joinOn;
       U.f1(pr.u.uJoin, join ? 1 : 0);
-      /* 交互期间同样画全量 —— 见 markInteract() 的说明：
-         降采样反而更慢（draw call 涨到 128）且导致「走线缺失」。 */
       for (const [rb0, rb1] of scene.ranges) {
         const b0 = Math.max(rb0, loB), b1 = Math.min(rb1, hiB);
         const total = Math.floor((b1 - b0) / scene.stride);
@@ -2892,6 +2916,12 @@ function draw() {
   gl.disable(gl.BLEND);
 
   const projPx = (cv.height / 2) / Math.tan(FOVY / 2);
+  if (rotating && drawShell) {
+    if (renderPages) renderPages.suspend();
+    hintEl.textContent = "";
+    drawShell(vp, eye, index.layers[cur]?.z || 0, mode);
+    return;
+  }
   const wpx = (projPx / Math.max(cam.dist, 1e-3)) * LINE_MM;
   if (renderPages) {
     tier = "flat";
@@ -3170,24 +3200,30 @@ addEventListener("resize", () => { buildSlider(); requestDraw(); });
 let pointers = new Map();
 let gesture = null;
 
-/* 小模型常驻显存。超过分页缓存容量时，pages.js 先画快速预览再逐页补齐。 */
-const INTERACT_STRIDE = 1;
-function markInteract() {
-  /* 不再降采样：把 interacting 当作「用户正在操作」的信号，
-     只用于帧间隔采样和防误降级，不影响绘制内容。 */
-  interacting = true;
+// Only a changing orbit gets the shell. Tapping, scrubbing layers, panning
+// and pinch zoom keep actual toolpaths. A stationary finger counts as idle.
+function endOrbit() {
   clearTimeout(interactTimer);
-  interactTimer = setTimeout(() => {
-    if (pointers.size > 0) return;
-    interacting = false;
-  }, 140);
+  interacting = false;
+  if (!rotating) return;
+  rotating = false;
+  ribbonKey = "";
+  requestDraw();
+}
+
+function orbit(dx, dy) {
+  cam.az -= dx * 0.0075;
+  cam.el = Math.max(-1.5, Math.min(1.5, cam.el + dy * 0.0075));
+  rotating = interacting = true;
+  clearTimeout(interactTimer);
+  interactTimer = setTimeout(endOrbit, 160);
 }
 
 cv.addEventListener("pointerdown", e => {
   try { cv.setPointerCapture(e.pointerId); } catch (err) { /* 合成事件/部分环境不支持 */ }
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
   gesture = null;
-  markInteract();
+  if (pointers.size > 1) endOrbit();
   if (pointers.size === 2) {
     const [a, b] = [...pointers.values()];
     gesture = { d: Math.hypot(a.x - b.x, a.y - b.y), cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2 };
@@ -3199,51 +3235,38 @@ cv.addEventListener("pointermove", e => {
   const dx = e.clientX - p.x, dy = e.clientY - p.y;
   p.x = e.clientX; p.y = e.clientY;
 
+  if (!dx && !dy) return;
   if (pointers.size === 2) {
     const [a, b] = [...pointers.values()];
     const d = Math.hypot(a.x - b.x, a.y - b.y);
     const cx = (a.x + b.x) / 2, cy = (a.y + b.y) / 2;
-    let zooming = false;
     if (gesture) {
       const ratio = gesture.d / Math.max(d, 1);
-      /* 双指手势里「缩放」和「平移/旋转」必须区别对待：
-         缩放时绝对不能降采样 —— 用户挤近就是为了看走线细节，
-         少画 2/3 直接表现为「走线缺失」。只有纯平移才降。 */
-      zooming = Math.abs(Math.log(Math.max(ratio, 1e-6))) > 0.004;
       cam.dist = Math.max(minCamDist(), cam.dist * Math.max(0.5, Math.min(2, ratio)));
       pan(cx - gesture.cx, cy - gesture.cy);
+      ribbonKey = "";
     }
     gesture = { d, cx, cy };
-    if (zooming) {
-      /* 缩放中保持完整质量：撤掉降采样标记，并让 ribbon 立刻按新缩放重建 */
-      interacting = false;
-      clearTimeout(interactTimer);
-      ribbonKey = "";
-    } else {
-      markInteract();
-    }
-  } else {
-    if (e.shiftKey || e.buttons === 2 || e.button === 2) pan(dx, dy);
-    else {
-      cam.az -= dx * 0.0075;
-      cam.el = Math.max(-1.5, Math.min(1.5, cam.el + dy * 0.0075));
-    }
-    markInteract();
-  }
+  } else if (pointers.size !== 1) return;
+  else if (e.shiftKey || e.buttons === 2 || e.button === 2) {
+    endOrbit();
+    pan(dx, dy);
+  } else orbit(dx, dy);
   requestDraw();
 });
 const endPtr = e => {
-  pointers.delete(e.pointerId);
-  if (pointers.size < 2) gesture = null;
-  if (pointers.size === 0) {
-    interacting = false;
-    clearTimeout(interactTimer);
-    ribbonKey = "";
-    requestDraw();
-  }
+  if (!pointers.delete(e.pointerId)) return;
+  gesture = null;
+  endOrbit();
 };
 cv.addEventListener("pointerup", endPtr);
 cv.addEventListener("pointercancel", endPtr);
+cv.addEventListener("lostpointercapture", endPtr);
+addEventListener("blur", () => {
+  pointers.clear();
+  gesture = null;
+  endOrbit();
+});
 cv.addEventListener("contextmenu", e => e.preventDefault());
 
 function pan(dx, dy) {
@@ -3266,8 +3289,7 @@ cv.addEventListener("wheel", e => {
     Math.min(cam.dist * (1 + Math.sign(e.deltaY) * 0.12), 4000));
   /* 滚轮/触控板缩放同样不降采样：缩放要看细节，必须完整走线。
      ribbonKey 清掉，让几何按新缩放重建（不重建会沿用旧缩放下的合并力度）。 */
-  interacting = false;
-  clearTimeout(interactTimer);
+  endOrbit();
   ribbonKey = "";
   requestDraw();
 }, { passive: false });
@@ -3283,10 +3305,10 @@ document.querySelectorAll("[data-mode]").forEach(b => {
 });
 
 cv.addEventListener("dblclick", () => {
+  if (!index?.bbox) return;
+  endOrbit();
   cam.az = -0.9; cam.el = 0.62;
-  const b = index.bbox;
-  cam.target = [(b[0] + b[3]) / 2, (b[1] + b[4]) / 2, (b[2] + b[5]) / 2];
-  cam.dist = Math.hypot(b[3] - b[0], b[4] - b[1], b[5] - b[2]) * 1.85;
+  fitCamera(index.bbox);
   requestDraw();
 });
 
