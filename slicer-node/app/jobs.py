@@ -20,8 +20,7 @@ QUEUED = "queued"
 RUNNING = "running"
 DONE = "done"
 FAILED = "failed"
-# 100MB 级 H3C G-code 的逐层解析会占约 2GB；小项目仍生成预览，大项目跳过并由
-# 前端提示（用户仍可手动点「生成预览」）。
+# Larger jobs use the streaming v6 geometry without a Klipper simulation.
 PREVIEW_MAX_BYTES = 48 * 1024 * 1024
 
 
@@ -181,18 +180,9 @@ class JobManager:
                 job.summary = summary
                 job.gcode_path = str(gcode)
                 job.status = DONE
-                # H3C direct projects can emit >100 MB of G-code; parsing all layers
-                # for the optional preview can hold ~2 GB and make the container
-                # health check time out.  Keep previews for normal-sized jobs and
-                # skip only really large outputs.
-                gcode_size = gcode.stat().st_size
-                if self.settings.preview and gcode_size <= PREVIEW_MAX_BYTES:
+                if self.settings.preview:
                     job.preview_status = "pending"
                     await self.build_preview(job, gcode)
-                elif self.settings.preview:
-                    job.preview_status = "off"
-                    job.summary["preview_error"] = (
-                        "G-code 过大（%.0f MB），已跳过逐层预览" % (gcode_size / 1048576))
             except SliceError as e:
                 job.status = FAILED
                 job.error = str(e)
@@ -212,7 +202,8 @@ class JobManager:
         bin_path = pdir / "segments.bin"
         idx_path = pdir / "index.json"
         try:
-            index = await asyncio.to_thread(gcode_mod.parse, gcode, bin_path)
+            index = await asyncio.to_thread(
+                gcode_mod.parse, gcode, bin_path, lightweight=gcode.stat().st_size > PREVIEW_MAX_BYTES)
             gcode_mod.write_index(index, idx_path)
         except Exception as e:  # noqa: BLE001 — 预览失败不该让切片算失败
             job.preview_status = "failed"

@@ -14,7 +14,7 @@ import shutil
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from . import mesh as meshmod
 
@@ -189,15 +189,36 @@ def list_models(settings) -> list[dict[str, Any]]:
     return out
 
 
-def save_upload(settings, filename: str, data: bytes) -> dict[str, Any]:
+def save_upload(settings, filename: str, data: bytes | BinaryIO) -> dict[str, Any]:
     name = safe_name(filename)
     dest = models_dir(settings) / name
     stem, suf = dest.stem, dest.suffix
     n = 2
-    while dest.exists():
-        dest = models_dir(settings) / ("%s-%d%s" % (stem, n, suf))
-        n += 1
-    dest.write_bytes(data)
+    while True:
+        try:
+            output = dest.open("xb")
+            break
+        except FileExistsError:
+            dest = models_dir(settings) / ("%s-%d%s" % (stem, n, suf))
+            n += 1
+    try:
+        with output:
+            if isinstance(data, bytes):
+                output.write(data)
+            else:
+                shutil.copyfileobj(data, output, 1024 * 1024)
+    except OSError:
+        dest.unlink(missing_ok=True)
+        raise
+    if suf.lower() == ".3mf":
+        import zipfile
+        try:
+            with zipfile.ZipFile(dest) as archive:
+                if "Metadata/project_settings.config" in archive.namelist():
+                    return {"file": dest.name, "size": dest.stat().st_size, "project": True}
+        except zipfile.BadZipFile:
+            dest.unlink(missing_ok=True)
+            raise ModelError("无效的 3MF 文件") from None
     try:
         return info(settings, dest.name, refresh=True)
     except meshmod.MeshError as e:

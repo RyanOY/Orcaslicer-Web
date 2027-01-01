@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>逐层预览</title>
+<style>
+body{margin:0;background:#10141a;color:#eee;font:14px system-ui;display:flex;flex-direction:column;height:100dvh}
+main{flex:1;min-height:0;display:grid;place-items:center}
+canvas{width:min(96vw,100dvh - 104px);aspect-ratio:1}
+footer{padding:10px;background:#1c2027;text-align:center}
+div{display:flex;align-items:center;gap:12px;margin-top:8px}
+button{background:#303743;color:white;font:20px system-ui;border:0;border-radius:10px;height:46px;width:48px}
+input{flex:1;min-width:0;accent-color:#ff7d38;height:40px}
+</style>
+<main><canvas width="960" height="960"></canvas></main>
+<footer><output>正在读取层表…</output><div>
+<button aria-label="上一层">−</button><input type="range" aria-label="层号" disabled min="0" value="0"><button aria-label="下一层">+</button>
+</div></footer>
+<script type="module">
+const id = new URLSearchParams(location.search).get("job");
+const url = "/jobs/" + encodeURIComponent(id) + "/preview";
+const ctx = document.querySelector("canvas").getContext("2d");
+const range = document.querySelector("input"), label = document.querySelector("output");
+let index, timer, pending;
+async function load(layer) {
+  const control = pending = new AbortController();
+  const meta = index.layers[layer];
+  try {
+    const res = await fetch(url + "/" + layer + "?v=" + index.version, {signal:control.signal});
+    if (!res.ok) throw Error("无法读取层数据");
+    const data = new DataView(await res.arrayBuffer());
+    if (control.signal.aborted) return;
+    const stride = index.version >= 7 ? 24 : 20;
+    if (data.byteLength !== meta.count * stride) throw Error("预览数据不完整");
+    const [x,y,,X,Y] = index.bbox;
+    const scale = 910 / Math.max(X-x,Y-y,1);
+    ctx.setTransform(scale,0,0,-scale,480-(x+X)*scale/2,480+(y+Y)*scale/2);
+    ctx.lineWidth = Math.max(.4,1.6/scale);
+    ctx.lineCap = "round";
+    let color;
+    for (let i=0; i<data.byteLength; i+=stride) {
+      const attr = index.attrs?.[data.getUint16(i+18,true)];
+      const next = index.tool_colors?.[attr?.[0]] || "#ff9f68";
+      if (color !== next || i % (stride*2048) === 0) {
+        if (color) ctx.stroke();
+        ctx.beginPath();
+        ctx.strokeStyle = color = next;
+      }
+      ctx.moveTo(data.getFloat32(i,true),data.getFloat32(i+4,true));
+      ctx.lineTo(data.getFloat32(i+8,true),data.getFloat32(i+12,true));
+    }
+    if (color) ctx.stroke();
+    label.textContent = `第 ${layer+1} / ${index.layers.length} 层 · Z ${meta.z} mm · ${meta.count ? "实际走线" : "无挤出"}`;
+  } catch(e) { if (!control.signal.aborted) label.textContent = e.message; }
+}
+function choose() {
+  clearTimeout(timer);
+  pending?.abort();
+  ctx.resetTransform();
+  ctx.clearRect(0,0,960,960);
+  const layer = Number(range.value);
+  label.textContent = "读取第 " + (layer+1) + " 层…";
+  timer = setTimeout(() => load(layer),75);
+}
+try {
+  const res = await fetch(url, {cache:"no-store"});
+  index = await res.json();
+  if (!index.bbox || !index.layers?.length) throw Error("没有可显示的挤出路径");
+  range.max = index.layers.length-1;
+  range.value = Math.max(0,index.layers.findIndex(l=>l.count));
+  range.disabled = false;
+  range.oninput = choose;
+  document.querySelectorAll("button").forEach((b,i)=>b.onclick=()=>{
+    range.value = Number(range.value)+(i?1:-1);
+    choose();
+  });
+  choose();
+} catch(e) { label.textContent = e.message; }
+</script>
+</html>

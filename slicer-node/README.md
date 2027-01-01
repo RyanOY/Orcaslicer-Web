@@ -2,7 +2,7 @@
 
 OrcaSlicer 的 HTTP 外壳。实际做的是**切片 + 摆盘 + 预览数据 + 配置管理 + 打印转发**（支持 Moonraker 与 H3C / Bambu Lab 局域网），并顺带把前端页面（`web/` 工作台、`viewer/` 层预览）一起发出来 —— 所以它其实是一个单体服务。
 
-**版本 v0.12.0**（`GET /health` 的 `version`）。功能清单见 [`../docs/feature-status.md`](../docs/feature-status.md)，版本时间线见 [`../docs/changelog.md`](../docs/changelog.md)。
+**版本 v0.13.0**（`GET /health` 的 `version`）。功能清单见 [`../docs/feature-status.md`](../docs/feature-status.md)，版本时间线见 [`../docs/changelog.md`](../docs/changelog.md)。
 
 ## 为什么不是「AppImage 装到 NAS 上」
 
