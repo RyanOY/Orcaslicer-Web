@@ -3,7 +3,7 @@
 > 在飞牛 NAS 上跑 OrcaSlicer CLI 做切片，整个 Cura/Orca 式的「选模型 → 摆盘 → 切片 → 层预览 → 发打印」
 > 工作流放在手机浏览器里。
 
-**当前版本：`slicer-node` v0.13.0**（`GET /health` 的 `version` 字段） · 最后更新 2027-01-01
+**当前版本：`slicer-node` v0.13.1**（`GET /health` 的 `version` 字段） · 最后更新 2027-01-01
 
 ---
 
@@ -92,7 +92,7 @@ orca-web-slicer/
 - **不需要 X / Xvfb**：Orca AppImage 的 CLI 在 headless 下原生可跑（实测，见 `docs/spike-results.md`）。
 - 以后想把切片挪到一台 x86 PC，只需把镜像按 amd64 重建，前端配置里换个地址。
 
-## 4. 功能清单（截至 0.13.0）
+## 4. 功能清单（截至 0.13.1）
 
 ### 4.1 切片内核
 | 能力 | 状态 | 说明 |
@@ -179,7 +179,7 @@ orca-web-slicer/
 
 用法、配置文件字段和局域网限制见 [docs/h3c-bambu.md](docs/h3c-bambu.md)。
 
-### 4.9 直接 3MF 项目 / 颜色效果（0.13.0）
+### 4.9 直接 3MF 项目 / 颜色效果（0.13.1）
 | 能力 | 状态 | 说明 |
 | --- | --- | --- |
 | [MakerWorld 手机流程](docs/makerworld.md) | 待 H3C 实机验证 | 原盘图、兼容工艺、分区配色、逐层走线、发送前核对 |
@@ -193,7 +193,7 @@ orca-web-slicer/
 
 ```bash
 # 生产实例
-容器   orcaweb3d    镜像 orca-slicer-node:0.13.0  端口 8039→8000
+容器   orcaweb3d    镜像 orca-slicer-node:0.13.1  端口 8039→8000
        restart: unless-stopped，NAS 重启会自动拉起
 数据   ./slicer-node/data06 → /data（任务/gcode/用户 profile）
 模型   /models 可选：把本机模型库只读挂进来（compose 里已写死一个示例路径，按需改）
@@ -206,7 +206,7 @@ H3C   ../../orca-h3c/squashfs-root → /opt/orca-h3c（2.6.0-dev；没有它只�
 ```bash
 cd slicer-node
 make appimage            # 下 OrcaSlicer 2.4.2 AppImage 到 vendor/
-make build               # docker build → orca-slicer-node:0.13.0
+make build               # docker build → orca-slicer-node:0.13.1
 docker compose up -d     # http://<host>:8039/
 ```
 

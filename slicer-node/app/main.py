@@ -46,7 +46,7 @@ manager = JobManager(settings)
 schema = Schema(Path(__file__).parent / "schema" / "params.json")
 ledger = spools_mod.Ledger(Path(settings.data_dir) / "spools.json")
 VERSION = {"orca": None}
-APP_VERSION = "0.13.0"   # 与 FastAPI 的 version、/health 的 version 保持一致
+APP_VERSION = "0.13.1"   # 与 FastAPI 的 version、/health 的 version 保持一致
 _preview_cache: dict[str, dict] = {}
 
 
@@ -584,7 +584,7 @@ async def project_slice(payload: dict = Body(default={})) -> JSONResponse:
     if not name or not machine or not process:
         raise HTTPException(400, "要选 3MF、机器和工艺配置")
     try:
-        plate = int(payload.get("plate") or 1)
+        plate = int(payload.get("plate", 1))
     except (TypeError, ValueError):
         raise HTTPException(400, "盘号不对") from None
     try:
@@ -597,6 +597,13 @@ async def project_slice(payload: dict = Body(default={})) -> JSONResponse:
         raise HTTPException(409, "文件已更换，请重新打开项目")
     if plate < 1:
         raise HTTPException(400, "盘号必须大于零")
+    # Honour older clients that explicitly selected whether to rearrange.
+    layout = payload.get("layout")
+    if layout is None:
+        layout = ("rearrange" if payload.get("arrange") is True else
+                  "preserve" if payload.get("arrange") is False else "auto")
+    if layout not in ("auto", "rearrange", "preserve"):
+        raise HTTPException(400, "未知的摆盘方式")
     plates = {int(p["id"]) for p in meta.get("plates") or []}
     if plate not in (plates or {1}):
         raise HTTPException(400, "这个 3MF 没有 %s 号盘" % plate)
@@ -699,7 +706,8 @@ async def project_slice(payload: dict = Body(default={})) -> JSONResponse:
     }
     ov = {"__slice_plate": plate, "__allow_newer": True, "__allow_mix_temp": True,
           "__project": proj_marker}
-    ov["__arrange"] = "1" if payload.get("arrange") is True else "0"
+    ov["__arrange"] = {"auto": "", "preserve": "0", "rearrange": "1"}[layout]
+    proj_marker["layout"] = layout
     docs = {"machine": machine_doc, "process": process_doc, "filaments": built["docs"]}
     if effect:
         label = "颜色效果 %s" % ("混色" if effect["mode"] == "mix" else "渐变")

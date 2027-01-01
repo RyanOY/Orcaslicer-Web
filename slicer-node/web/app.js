@@ -2114,6 +2114,7 @@ async function renderPreview(skipJobList) {
   const project = state.job.overrides?.__project;
   $("#pv-sum").textContent = [
     project?.plate ? `盘 ${project.plate}` : "",
+    s.rearranged ? "已请求重排，请核对位置和数量" : "",
     s.layers ? `${s.layers} 层` : "",
     s.sliced_time ? fmtTime(s.sliced_time) : "",
     s.gcode_bytes ? fmtBytes(s.gcode_bytes) : "",
@@ -2377,8 +2378,12 @@ function projectLayout() {
   $("#project-plate-hint").textContent = `原盘 ${plate} · H3C 0.4 mm`;
   $("#project-objects").textContent = objects.slice(0,5).map(o=>o.name).join(" · ")
     + (objects.length > 5 ? ` 等 ${objects.length} 个对象` : "");
-  $("#project-layout-note").textContent = $("#project-arrange").checked
-    ? "图为原始布局，重排结果请在切片预览中核对。" : "按原布局切片。跨机型越界时可尝试重排。";
+  const hints = {
+    auto: "先使用切片器默认布局。找不到可打印对象时，只对当前盘重排重试一次。",
+    preserve: "保持文件坐标，越界时停止切片。",
+    rearrange: "图为原盘，重排后请核对位置和数量。"
+  };
+  $("#project-layout-note").textContent = hints[$("#project-arrange").value];
 }
 
 function projectControls() {
@@ -3322,7 +3327,7 @@ function projectRenderPanel() {
     projectState.plate = Number(plates[0].id);
   }
   psel.value = String(projectState.plate);
-  $("#project-arrange").checked = false;
+  $("#project-arrange").value = "auto";
   $("#project-source").value = "file";
   projectLayout();
   projectControls();
@@ -3350,8 +3355,8 @@ async function openProjectEditor(file) {
     } catch { /* ignore */ }
     const plan = projectDefaultPlan(meta, stored);
     const plates = (meta.plates && meta.plates.length) ? meta.plates : [{ id: 1 }];
-    const plate = Number(stored && stored.plate) ||
-      (plates.some(p => Number(p.id) === 1) ? 1 : Number(plates[0].id) || 1);
+    const plate = Number(stored?.plate) ||
+      Number(plates.find(p=>p.objects?.length)?.id ?? plates[0].id);
     projectState = { file, meta, plan, plate, regions:stored?.regions || {}, ams:amsIdentity() };
     projectEffectEnsure(projectState.plan.effect, meta);
     projectRenderPanel();
@@ -3446,7 +3451,7 @@ async function projectSlice() {
     const body = {
       file: projectState.file, revision:projectState.meta.revision, ams:projectState.ams,
       machine:"h3c-0.4", process:"h3c-020-standard", edits,
-      arrange:$("#project-arrange").checked, use_source:$("#project-source").value === "file",
+      layout:$("#project-arrange").value, use_source:$("#project-source").value === "file",
       plate: projectState.plate,
       plan: projectPlanForServer(),
     };
@@ -3595,6 +3600,7 @@ function renderJobCard() {
       rows.push(["AMS "+slot, [tray.material,tray.sub,tray.color].filter(Boolean).join(" ")]);
   }
   if (s.warning_message) rows.push(["切片警告",String(s.warning_message)]);
+  if (s.rearranged) rows.push(["摆盘", "已请求重排，请核对预览中的位置和数量"]);
   if (plateNo) rows.splice(4, 0, ["盘", String(plateNo)]);
   rows.forEach(([k, v]) => box.append(el("div", "k", k), el("div", null, v)));
   const jobH3c = /h3c/i.test(job.machine || "");

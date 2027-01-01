@@ -59,7 +59,11 @@
           <div class="project-layout">
             <img id="project-image" hidden alt="文件内原盘缩略图">
             <div><b id="project-plate-hint"></b><div class="hint" id="project-objects"></div>
-              <label><input type="checkbox" id="project-arrange"> 交给切片器重新排列</label>
+              <select id="project-arrange" aria-label="摆盘方式">
+                <option value="auto">自动 · 必要时重排</option>
+                <option value="preserve">严格保留原布局</option>
+                <option value="rearrange">直接重排</option>
+              </select>
               <div class="hint" id="project-layout-note"></div>
             </div>
           </div>
@@ -438,6 +442,6 @@
 </main>
 
 <div class="toast" id="toast"></div>
-<script type="module" src="app.js?v=0130"></script>
+<script type="module" src="app.js?v=0131"></script>
 </body>
 </html>

@@ -22,6 +22,11 @@ if '--help' in sys.argv:
     print("Mock Orca")
     sys.exit()
 assert '--export-3mf' in sys.argv and sys.argv[sys.argv.index('--slice')+1]=='2'
+if '--arrange' not in sys.argv:
+    Path("out/result.json").write_text('{"return_code":-50}')
+    sys.exit(206)
+assert sys.argv[sys.argv.index("--arrange")+1] == "1"
+assert Path("out-before-rearrange/result.json").exists()
 assert json.load(open("process.json"))["wall_loops"] == "4"
 with zipfile.ZipFile("model.3mf") as model:
     settings = json.loads(model.read("Metadata/project_settings.config"))
@@ -65,6 +70,8 @@ with zipfile.ZipFile('out/plate.3mf','w') as z:
             page.wait_for_selector("#view-models.on")
             page.set_input_files("#upfile", folder / "sample.3mf")
             page.wait_for_selector("#project-panel:visible")
+            assert page.locator("#project-plate").input_value() == "2"
+            page.select_option("#project-plate", "1")
             page.select_option("#project-plate", "2")
             assert page.locator("[data-key=layer_height]").input_value() == "0.16"
             page.fill("[data-key=wall_loops]", "4")
@@ -78,6 +85,7 @@ with zipfile.ZipFile('out/plate.3mf','w') as z:
                 if view == "preview":
                     frame = page.frame_locator("#pvframe")
                     frame.get_by_text("实际走线").wait_for()
+                    assert "已请求重排" in page.locator("#pv-sum").inner_text()
                     frame.get_by_label("下一层").click()
                     frame.get_by_text("第 2 / 2 层").wait_for()
                     page.click("#btn-topprint")

@@ -1,4 +1,4 @@
-VERSION   ?= 0.13.0
+VERSION   ?= 0.13.1
 BASE_IMAGE ?= ubuntu:24.04
 PORT      ?= 8039
 CONTAINER ?= orcaweb3d
