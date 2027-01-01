@@ -411,7 +411,8 @@ def _indexed_mesh(tris: list[Tri]) -> str:
 
 
 def write_3mf(path: Path, objects: list[dict], plate_name: str = "plate",
-              filament_docs: list[dict] | None = None) -> None:
+              filament_docs: list[dict] | None = None,
+              project_extra: dict | None = None) -> None:
     """objects: [{name, tris, extruder}] —— 三角形已是最终坐标（含摆放变换）。
 
     单耗材 → 朴素 3MF（对象内联 mesh，Orca 当模型文件导入）。
@@ -421,7 +422,7 @@ def write_3mf(path: Path, objects: list[dict], plate_name: str = "plate",
     """
     multi = any((o.get("extruder") or 1) > 1 for o in objects)
     if multi:
-        _write_project(path, objects, plate_name, filament_docs or [])
+        _write_project(path, objects, plate_name, filament_docs or [], project_extra)
     else:
         _write_flat(path, objects, plate_name)
 
@@ -457,7 +458,8 @@ def _first(value) -> str:
 
 
 def _write_project(path: Path, objects: list[dict], plate_name: str,
-                   filament_docs: list[dict]) -> None:
+                   filament_docs: list[dict],
+                   project_extra: dict | None = None) -> None:
     """多耗材工程布局：网格全部内联在主 3dmodel.model，元数据放 Metadata/。
 
     踩过的坑：早先按「主模型只放 <components>、网格拆到
@@ -507,6 +509,8 @@ def _write_project(path: Path, objects: list[dict], plate_name: str,
         "single_extruder_multi_material": "1",
         "print_settings_id": "orca-web",
     }
+    if project_extra:
+        project.update(project_extra)
 
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("[Content_Types].xml", CONTENT_TYPES)

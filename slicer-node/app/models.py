@@ -243,7 +243,10 @@ def load_mesh(settings, name: str, part_id: str | None = None) -> meshmod.Mesh:
             raise ModelError("找不到部件 %s" % part_id)
     else:
         m = meshmod.load(path)
-    if len(_mesh_cache) > 64:
+    # 每份 Mesh 是 Python 的三角形元组，86 部件 3MF 很容易到 2GB+。
+    # 缓存只保留最近 8 个部件；3D 摆盘本身在浏览器侧缓存二进制，
+    # 服务端重复请求时重解析的代价远小于把整个容器拖进 OOM/健康检查超时。
+    if len(_mesh_cache) >= 8:
         _mesh_cache.clear()
     _mesh_cache[key] = (st.st_size, int(st.st_mtime), m)
     return m

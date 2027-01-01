@@ -16,10 +16,10 @@
 
 ### `GET /health`
 ```json
-{"ok": true, "version": "0.10.4", "orca": "OrcaSlicer-2.4.2",
+{"ok": true, "version": "0.12.0", "orca": "OrcaSlicer-2.4.2",
  "orca_bin": "/opt/orca/bin/orca-slicer",
  "profiles": {"machine": ["voron24-350", "..."], "process": ["..."], "filament": ["..."]},
- "queue": {"running": 0, "pending": 0}, "schema_params": 774, "models": 12}
+ "queue": {"running": 0, "pending": 0}, "schema_params": 778, "models": 12}
 ```
 
 ### `GET /schema`
@@ -167,7 +167,7 @@ v4 无 attrs（18 B/段），v<4 无截面（17 B/段）。前端据 `version`/`
 
 ---
 
-## 6. 打印（Moonraker）
+## 6. 打印（Moonraker / H3C-Bambu）
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -256,3 +256,99 @@ spool_weight_g, filament, note, slot`（`filament` 是绑定的切片耗材配�
 - 层预览二进制布局变更必须同时升 `index.version`（并同步 `stride`），前端按版本分支，**不能只改语义**。
 - `INDEX_VERSION`（模型索引缓存）变更要 +1，否则旧缓存会喂出错误轮廓。
 - 新增字段只增不改；改语义就要升版本号。
+
+---
+
+## 10. H3C / Bambu、直接 3MF 与颜色效果（0.12.0）
+
+### 10.1 打印机类型
+
+`GET/PUT /printer` 的配置多出 H3C / Bambu 字段：
+
+```json
+{
+  "type": "bambu",
+  "url": "192.168.1.50",
+  "name": "H3C",
+  "serial": "打印机序列号",
+  "access_code": "8 位 LAN 访问码",
+  "ftp_port": 990,
+  "mqtt_port": 8883,
+  "ams_slot": 0
+}
+```
+
+- `type`：`moonraker`（默认）或 `bambu`。
+- `access_code` / `api_key` 在 `GET /printer` 中始终返回 `***`；再 PUT 时留空/传 `***` 表示不改。
+- `ams_slot` 范围 0..8（H3C 9 槽 AMS 的默认槽）。
+- `POST /printer/test` 按 `type` 分流：Moonraker HTTP 或 Bambu MQTT 探活。
+- `POST /jobs/{id}/print` 要求 H3C 机型任务与 `type=bambu` 配置匹配；普通多色没有映射会返回 409。
+  默认只上传，`start=true` 才下发开始打印。
+
+### 10.2 直接 3MF 项目
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/models/{name}/project` | 读取原 3MF 的盘、耗材、涂色/混色、项目颜色元数据 |
+| POST | `/project/slice` | 来源 3MF 直接切片，保留几何/涂色/盘布局，只替换耗材/叠色设置 |
+
+`POST /project/slice` 请求：
+
+```json
+{
+  "file": "painted.3mf",
+  "machine": "h3c-0.4",
+  "process": "h3c-020-standard",
+  "plate": 1,
+  "plan": {
+    "base": {"1": 0, "2": 1},
+    "mixes": [
+      {"index": 3, "components": [1, 2], "ratios": [0.6, 0.4], "gradient": false}
+    ],
+    "effect": {"mode": "gradient", "extra": [2], "gradient_start": 0.01, "gradient_end": 0.99}
+  }
+}
+```
+
+- 需要 `machine` 为 H3C 且打印机配置 `type=bambu`；需要实时读到 AMS 槽位。
+- `plan.base` 把 project filament index 映射到 AMS 槽位；`plan.mixes` 描述自带混色耗材。
+- `plan.effect` 用于单一实际颜色的项目叠色：基础色 + 1 个额外色（渐变）或 1~2 个额外色（混色）。
+- 叠色/混色的实际物理效果仍取决于 H3C 固件；`3MF` 不重建，paint 不丢。
+
+### 10.3 摆盘页颜色效果耗材
+
+`POST /plate/slice` 增加 `effects`：
+
+```json
+{
+  "filaments": ["effect:1720000000000"],
+  "effects": {
+    "effect:1720000000000": {
+      "mode": "gradient",
+      "components": [0, 1],
+      "ratios": [0.5, 0.5],
+      "gradient_start": 0.01,
+      "gradient_end": 0.99
+    }
+  }
+}
+```
+
+- `mode`：`mix`（2/3 个组件）或 `gradient`（正好 2 个组件，比例固定 50/50）。
+- `components` 是 AMS 槽位（0..8）；所有组件必须是同一种材料。
+- 虚拟耗材写入 project 的 `filament_is_mixed*` / `filament_mixed_*` / `filament_mixed_gradient*`；
+  对象 `extruder` 会自动重映射到新虚拟槽。
+- 目前仅 H3C 机型生效；需要 `type=bambu` 才能读取 AMS。
+
+### 10.4 预览字段
+
+`GET /jobs/{id}/preview` 增加：
+
+- `tool_colors`：`["#RRGGBB", ...]` 数组，下标 = G-code 工具号；viewer 的“挤出机”着色使用它。
+- `effect`：`{mode:"gradient"|"mix", tools:[...], colors:[...], ratios:[...],
+  gradient_start, gradient_end}`；viewer 的“颜色效果”着色使用它。
+- 渐变按 `index.layers` 中真实层高区间合成：
+  `w = start + (end-start) * clamp((z-z0)/(z1-z0))`；不是按 3MF bbox 硬分割。
+
+H3C 的 gcode 标记是 `; CHANGE_LAYER` / `; Z_HEIGHT:` / `; FEATURE:`；
+H3C 预览二进制仍为 v7（24 B/段），`attrs` 表包含 tool/speed/fan/temp/accel/jerk。

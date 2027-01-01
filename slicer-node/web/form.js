@@ -2,10 +2,158 @@
 // 用它的地方有两处：配置编辑页、切片页的「参数覆盖」。
 
 const UNIT_FIX = { "mm/s²": "mm/s²", "%": "%" };
+let dlSeq = 0;
+
+function attachValueList(wrap, inp, key, def) {
+  const vals = def.vals || [];
+  if (!vals.length) return;
+  const dl = el("datalist");
+  dl.id = "dl-" + String(key).replace(/[^a-zA-Z0-9_-]/g, "_") + "-" + (++dlSeq);
+  const labels = def.vlbl_zh || def.vlbl || [];
+  vals.forEach((v, i) => {
+    const o = el("option");
+    o.value = v;
+    o.label = labels[i] || v;
+    dl.append(o);
+  });
+  inp.setAttribute("list", dl.id);
+  wrap.append(dl);
+}
 
 export function isSimple(def) {
   const m = def.mode || "simple";
   return m === "simple" || m === "beginner";
+}
+
+// ---------------------------------------------------------------- Bambu Studio 式工艺布局
+// Orca 的参数 schema 只有 Quality/Strength/Speed/Support/Others 这类一级分类，
+// 没有 Bambu Studio 里的二级小节；这里按参数族补一层逻辑分组，页面再按
+// 质量/强度/速度/支撑/其他做顶部标签页。
+const BAMBU_TABS = [
+  { id: "quality", title: "质量" },
+  { id: "strength", title: "强度" },
+  { id: "speed", title: "速度" },
+  { id: "support", title: "支撑" },
+  { id: "others", title: "其他" },
+];
+
+const BAMBU_SECTION_ORDER = {
+  quality: ["层高与线宽", "接缝", "熨烫", "墙生成", "精度与补偿", "表面处理", "悬垂", "其他"],
+  strength: ["墙", "顶层/底层", "填充", "桥接", "其他"],
+  speed: ["速度", "加速度", "Jerk/缓冲", "冷却", "其他"],
+  support: ["树状支撑", "Brim", "支撑", "裙边与底垫", "其他"],
+  others: ["擦料塔", "流量", "换料/回抽", "G-code / 输出", "多材料/互锁", "打印床", "其他"],
+};
+
+const BAMBU_SECTION_RULES = {
+  quality: [
+    ["层高与线宽", /(^|_)(layer_height|line_width)(_|$)|^initial_layer_print_height$/],
+    ["接缝", /seam/],
+    ["熨烫", /ironing/],
+    ["墙生成", /wall_generator|wall_transition|wall_direction|wall_distribution|only_one_wall|precise_outer_wall|scarf|wipe_|reduce_crossing_wall/],
+    ["精度与补偿", /precision|compensation|elefant|slice_closing|resolution|arc_fitting|wall_sequence|wall_maximum|overhang_reverse|smoothing|polygon|rachis|gap_fill|top_surface_expansion|bottom_surface_expansion|min_bead|min_feature|min_length|hole_to_polyhole|small_area|precise_z_height|filter_out_gap_fill/],
+    ["表面处理", /fuzzy_skin|spiral_mode/],
+    ["悬垂", /overhang/],
+    ["其他", /.*/],
+  ],
+  strength: [
+    ["墙", /(^|_)(wall|wall_loops|thin_wall|only_one_wall|fill_multiline)(_|$)/],
+    ["顶层/底层", /top_shell|bottom_shell|top_surface|bottom_surface|shell/],
+    ["填充", /infill|fill_|gyroid|lateral_lattice|internal_solid|sparse_infill|lightning|mmu_segmented_region/],
+    ["桥接", /bridge/],
+    ["其他", /.*/],
+  ],
+  speed: [
+    ["速度", /speed|volumetric_speed|junction_deviation|small_perimeter_threshold/],
+    ["加速度", /acceleration|accel/],
+    ["Jerk/缓冲", /jerk|scv|square_corner/],
+    ["冷却", /cooling|fan_|slow_down_for_curled/],
+    ["其他", /.*/],
+  ],
+  support: [
+    ["树状支撑", /tree_support/],
+    ["Brim", /brim/],
+    ["支撑", /support|max_bridge_length/],
+    ["裙边与底垫", /skirt|draft_shield|raft_|pad_/],
+    ["其他", /.*/],
+  ],
+  others: [
+    ["擦料塔", /prime_tower|wipe_tower|purge_|flush_|tower/],
+    ["流量", /flow_ratio|flowrate|flow_rate|extrusion_rate_smoothing|max_volumetric_extrusion_rate_slope|calib_flowrate|set_other_flow_ratios/],
+    ["G-code / 输出", /gcode|post_process|filename_format|notes|label_objects/],
+    ["换料/回抽", /filament_|change_filament|toolchange|retract|ramming|loading_speed|unloading_speed|wipe|ooze_prevention/],
+    ["多材料/互锁", /interlocking|mmu_|single_extruder_multi_material|print_extruder|prime_volume|preheat_|standby_temperature|wiping_volumes|timelapse|print_order|print_sequence|exclude_object|enable_wrapping_detection/],
+    ["打印床", /curr_bed_type|bed_|plate_/],
+    ["其他", /.*/],
+  ],
+};
+
+function bambuProcessTab(key, meta) {
+  if (/^(tree_support|brim_|pad_)/.test(key)) return "support";
+  if (/^(prime_tower|wipe_tower)/.test(key)) return "others";
+  const cat = String((meta && (meta.cat_zh || meta.cat)) || "");
+  if (/支撑|support/i.test(cat)) return "support";
+  if (/强度|strength/i.test(cat)) return "strength";
+  if (/质量|quality|层和墙/i.test(cat)) {
+    // 桥接填充属于强度；schema 里 bridge_flow 被归到质量，这里按参数族纠正。
+    if (/bridge/.test(key)) return "strength";
+    return "quality";
+  }
+  if (/速度|speed/i.test(cat)) return "speed";
+  if (/speed|acceleration|junction_deviation|volumetric_extrusion_rate_slope|small_perimeter_threshold|slowdown_for_curled_perimeters/.test(key)) return "speed";
+  if (/skirt|draft_shield|raft_|pad_/.test(key)) return "support";
+  if (/fuzzy_skin|spiral_mode|resolution|enable_arc_fitting|precise_outer_wall|precise_z_height|wall_|only_one_wall|min_bead_width|min_feature_size|min_length|hole_to_polyhole|small_area/.test(key)) return "quality";
+  return "others";
+}
+
+function bambuProcessSection(tabId, key) {
+  for (const [title, re] of (BAMBU_SECTION_RULES[tabId] || [])) {
+    if (re.test(key)) return title;
+  }
+  return "其他";
+}
+
+/**
+ * 将一组 process 参数 key 按 Bambu Studio 的质量/强度/速度/支撑/其他分层。
+ * @param {object} params  key -> schema 元数据
+ * @param {string[]} keys  按 schema 顺序排列的参数名
+ * @returns {{tabs:{id:string,title:string}[], groups:{cat:string,keys:string[],tab:string,tabTitle:string}[]}}
+ */
+export function buildBambuProcessLayout(params, keys) {
+  const tabMaps = new Map();
+  for (const k of keys) {
+    const meta = params[k] || {};
+    const tabId = bambuProcessTab(k, meta);
+    const section = bambuProcessSection(tabId, k);
+    if (!tabMaps.has(tabId)) tabMaps.set(tabId, new Map());
+    const secMap = tabMaps.get(tabId);
+    if (!secMap.has(section)) secMap.set(section, []);
+    secMap.get(section).push(k);
+  }
+  const tabs = [];
+  const groups = [];
+  for (const t of BAMBU_TABS) {
+    const secMap = tabMaps.get(t.id);
+    if (!secMap || !secMap.size) continue;
+    const order = BAMBU_SECTION_ORDER[t.id] || [];
+    const titles = [
+      ...order.filter((s) => secMap.has(s)),
+      ...[...secMap.keys()].filter((s) => !order.includes(s)),
+    ];
+    if (!titles.length) continue;
+    tabs.push(t);
+    for (const title of titles) {
+      for (const k of secMap.get(title)) {
+        let g = groups.find((x) => x.tab === t.id && x.cat === title);
+        if (!g) {
+          g = { cat: title, keys: [], tab: t.id, tabTitle: t.title };
+          groups.push(g);
+        }
+        g.keys.push(k);
+      }
+    }
+  }
+  return { tabs, groups };
 }
 
 // Orca 的 preset 里布尔存成字符串（"0"/"1"），而 Boolean("0") === true。
@@ -87,6 +235,7 @@ function controlFor(key, def, value, onSet) {
       if (raw === "") return onSet(undefined);
       onSet(t === "int" ? parseInt(raw, 10) : parseFloat(raw));
     };
+    attachValueList(wrap, inp, key, def);
     wrap.append(inp);
     const unit = def.unit || (t === "percent" ? "%" : "");
     if (unit) wrap.append(el("span", "unit", unit));
@@ -103,6 +252,7 @@ function controlFor(key, def, value, onSet) {
       if (raw === "") return onSet(undefined);
       onSet(/%$/.test(raw) ? raw : parseFloat(raw));
     };
+    attachValueList(wrap, inp, key, def);
     wrap.append(inp, el("span", "unit", def.unit || "mm / %"));
     return wrap;
   }
@@ -200,8 +350,31 @@ function controlFor(key, def, value, onSet) {
 export function renderForm(container, data, doc, opts) {
   const mode = opts.mode || "simple";
   const q = (opts.search || "").trim().toLowerCase();
+  const tabs = opts.tabs || [];
+  const tabbed = tabs.length > 0 && !q;
   container.textContent = "";
   let shown = 0;
+
+  let bar = null;
+  let bodies = null;
+  const visibleByTab = new Map();
+  if (tabbed) {
+    bar = el("div", "form-tabs");
+    container.append(bar);
+    bodies = new Map();
+    for (const t of tabs) {
+      const b = el("button", "form-tab", t.title);
+      b.type = "button";
+      b.dataset.tab = t.id;
+      bar.append(b);
+      const body = el("div", "tab-body");
+      body.dataset.tab = t.id;
+      body.style.display = "none";
+      container.append(body);
+      bodies.set(t.id, body);
+      visibleByTab.set(t.id, 0);
+    }
+  }
 
   for (const g of data.groups || []) {
     const keys = g.keys.filter(k => {
@@ -214,9 +387,10 @@ export function renderForm(container, data, doc, opts) {
     });
     if (!keys.length) continue;
 
-    const sec = el("section", "grp" + (q ? " open" : (shown < 2 ? " open" : "")));
+    const sec = el("section", "grp" + ((q || tabbed || shown < 2) ? " open" : ""));
     const h = el("h3");
-    h.append(el("span", null, g.cat), el("span", "n", keys.length + " 项"));
+    const title = q && g.tabTitle ? `${g.tabTitle} · ${g.cat}` : g.cat;
+    h.append(el("span", null, title), el("span", "n", keys.length + " 项"));
     h.onclick = () => sec.classList.toggle("open");
     const body = el("div", "body");
 
@@ -241,11 +415,47 @@ export function renderForm(container, data, doc, opts) {
       shown++;
     }
     sec.append(h, body);
-    container.append(sec);
+    const target = (tabbed && g.tab && bodies && bodies.get(g.tab)) || container;
+    target.append(sec);
+    if (tabbed && g.tab) visibleByTab.set(g.tab, (visibleByTab.get(g.tab) || 0) + keys.length);
   }
 
   if (!shown) {
     container.append(el("div", "hint", q ? "没匹配到参数" : "这个视图下没有可改的参数，切到「全部」看看"));
+  }
+
+  if (tabbed && bar && bodies) {
+    // 空标签（当前模式下没有任何参数）不显示；保留上次停留的标签。
+    let active = tabs.find(t => t.id === container.dataset.formTab && visibleByTab.get(t.id) > 0);
+    if (!active) active = tabs.find(t => visibleByTab.get(t.id) > 0);
+    if (active) {
+      container.dataset.formTab = active.id;
+      for (const t of tabs) {
+        const btn = bar.querySelector(`button[data-tab="${t.id}"]`);
+        if (!visibleByTab.get(t.id)) {
+          if (btn) btn.style.display = "none";
+          const bd = bodies.get(t.id);
+          if (bd) bd.style.display = "none";
+          continue;
+        }
+        if (btn) btn.classList.toggle("on", t.id === active.id);
+        const bd = bodies.get(t.id);
+        if (bd) bd.style.display = t.id === active.id ? "" : "none";
+      }
+      bar.querySelectorAll("button").forEach(btn => {
+        btn.onclick = () => {
+          const id = btn.dataset.tab;
+          container.dataset.formTab = id;
+          bar.querySelectorAll("button").forEach(x => x.classList.toggle("on", x === btn));
+          for (const t of tabs) {
+            const bd = bodies.get(t.id);
+            if (bd) bd.style.display = t.id === id ? "" : "none";
+          }
+        };
+      });
+    } else {
+      bar.style.display = "none";
+    }
   }
   return shown;
 }

@@ -2,6 +2,57 @@
 
 ---
 
+## v0.12.0 — 2027-01-01
+
+**主题：从 Voron / Moonraker 扩展到 H3C（拓竹局域网）与多色 3MF；把颜色效果、渐变预览和直接项目叠色补齐。**
+
+### 1. H3C / Bambu Lab 局域网打印
+
+- 新增 `app/bambu.py`：FTPS 990 上传（隐式 TLS）+ MQTT 8883 状态/开始打印。
+- `printer.type` 支持 `moonraker` / `bambu`；H3C 访问码按敏感字段保存，`GET /printer` 打码。
+- H3C 机型切片改用挂载的 2.6.0-dev OrcaSlicer，并用 `--export-3mf plate.3mf`
+  保留 `slice_info` / 热端映射；没有 H3C 二进制时 Voron 默认 2.4.2 流程不变。
+- 新增 9 槽 AMS 配置与 `h3c-0.4` 机器、`h3c-020-standard` 工艺、两批 H3C/AMS 耗材 profile。
+- `POST /jobs/{id}/print` 默认仍只上传；`start=true` 才下发开始命令。
+- 普通 H3C 多色任务没有 AMS 映射时会拒绝开始打印；颜色效果/直接 3MF 项目走完整映射。
+
+### 2. 直接 3MF 项目
+
+- 新接口 `GET /models/{name}/project`、`POST /project/slice`：
+  保留原始 `<model>`/paint/盘布局，只替换 project 内的耗材与叠色设置。
+- 支持读取 3MF 的 filament/plate/paint 元数据；不可重建的部件不再经过拆件拼盘。
+- 目前直接项目叠色只支持 H3C 机型 + `type=bambu` 配置。
+
+### 3. 摆盘颜色效果与渐变预览
+
+- 摆盘页新增“混色/渐变色”耗材，从 AMS 槽位中选 2 或 3 个组件；配置进入
+  `filaments` 的 `effect:` token 与 `effects`。
+- `POST /plate/slice` 把虚拟组件写进 project 的
+  `filament_is_mixed` / `filament_mixed_components` / `filament_mixed_sublayer_ratios` /
+  `filament_mixed_gradient` / `filament_mixed_gradient_range`。
+- `/jobs/{id}/preview` 增加 `tool_colors` 与 `effect`；viewer 增加“颜色效果”着色，
+  挤出机模式显示 AMS 实际颜色，渐变按真实层高区间合成而不是硬分割。
+- H3C 预览解析器升到 v7，支持 `; CHANGE_LAYER` / `; Z_HEIGHT:` / `; FEATURE:`。
+
+### 4. 其他
+
+- schema 参数从 774 增至 778。
+- 模型网格缓存从 64 份降到最近 8 份，避免大 3MF 拖进 OOM。
+- 修复 H3C 任务机器/打印机类型不匹配、重复打印提交、AMS 槽位不一致等保护。
+- 文档补充 `docs/h3c-bambu.md`；README 更新到 0.12.0。
+
+### 验证
+
+- job `9df303df4710`：2 色渐变，`#00AE42` + `#E24585`，240 层；
+  viewer 的“颜色效果”能按高度合成，`挤出机`能看到 T1/T2 实际色。
+- 构造过 60/40 混色测试任务，接口/预览正常，测试后已删除。
+- H3C 2.6.0-dev 切片、`plate.3mf` 导出、AMS 实时读取均验证过。
+- **没有由本仓库自动开始过实际打印**；H3C 混色的物理效果仍需实机确认。
+
+**部署**：`orca-slicer-node:0.12.0`，8039，health=0.12.0（H3C 需挂载 2.6.0-dev 目录）。
+
+---
+
 ## v0.11.6 — 2026-11-01
 
 **主题：把 0.11.5 的收缩率补完 —— 切片页能改、摆盘检查按放大后的尺寸算。**

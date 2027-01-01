@@ -14,6 +14,7 @@ import re
 import shutil
 import tempfile
 import time
+import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -23,8 +24,10 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import moonraker
+from . import bambu
 from . import plate as plate_mod
 from . import models as model_mod
+from . import project as project_mod
 from . import printer as printer_mod
 from . import profiles as prof
 from . import spools as spools_mod
@@ -43,7 +46,7 @@ manager = JobManager(settings)
 schema = Schema(Path(__file__).parent / "schema" / "params.json")
 ledger = spools_mod.Ledger(Path(settings.data_dir) / "spools.json")
 VERSION = {"orca": None}
-APP_VERSION = "0.11.6"   # 与 FastAPI 的 version、/health 的 version 保持一致
+APP_VERSION = "0.12.0"   # 与 FastAPI 的 version、/health 的 version 保持一致
 _preview_cache: dict[str, dict] = {}
 
 
@@ -72,7 +75,7 @@ async def _spool_watch() -> None:
             if not ledger.state()["spools"]:
                 prev = None
                 continue
-            live = await asyncio.to_thread(moonraker.live, load_printer())
+            live = await asyncio.to_thread(_live, load_printer())
             cur = live.get("state") or ""
             if prev in ("printing", "paused") and cur in (
                     "complete", "cancelled", "error", "shutdown", "standby", "ready"):
@@ -85,7 +88,28 @@ async def _spool_watch() -> None:
             continue
 
 
+def _is_bambu(cfg: dict) -> bool:
+    return (cfg.get("type") or "moonraker") == "bambu"
+
+
+def _live(cfg: dict) -> dict[str, Any]:
+    return bambu.live(cfg) if _is_bambu(cfg) else moonraker.live(cfg)
+
+
 app = FastAPI(title="orca slicer node", version=APP_VERSION, lifespan=lifespan)
+
+
+@app.middleware("http")
+async def _no_cache_static(request: Request, call_next):
+    """让 Web 静态资源和首页每次重新验证，避免手机长期拿旧 app.js。
+    之前按钮改版后页面仍然显示旧卡片，就是浏览器缓存了旧 JS/CSS。"""
+    resp = await call_next(request)
+    path = request.url.path
+    if path == "/" or path.endswith((".js", ".css", ".html")):
+        resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        resp.headers["Pragma"] = "no-cache"
+        resp.headers["Expires"] = "0"
+    return resp
 
 
 # ---------------------------------------------------------------- 基础
@@ -142,14 +166,36 @@ async def get_schema(kind: str | None = None) -> dict[str, Any]:
 
 @app.get("/profiles")
 async def profiles() -> dict[str, Any]:
-    return {k: prof.entries(settings, k) for k in prof.KINDS}
+    data = {k: prof.entries(settings, k) for k in prof.KINDS}
+    # 给前端配对用：机器显示名/默认工艺、工艺的 compatible_printers。
+    # 只读 profile 文件，量很小；名字不匹配时前端会保守地保留当前选择。
+    for m in data.get("machine", []):
+        try:
+            doc = prof.load(settings, "machine", m["name"])
+        except prof.ProfileError:
+            continue
+        m["display_name"] = doc.get("name") or m["name"]
+        m["printer_model"] = doc.get("printer_model") or ""
+        m["default_print_profile"] = doc.get("default_print_profile") or ""
+    for p in data.get("process", []):
+        try:
+            doc = prof.load(settings, "process", p["name"])
+        except prof.ProfileError:
+            continue
+        p["display_name"] = doc.get("name") or p["name"]
+        p["compatible"] = doc.get("compatible_printers") or []
+    return data
 
 
 @app.get("/profiles/{kind}/{name}")
 async def profile_detail(kind: str, name: str) -> dict[str, Any]:
     try:
-        doc = prof.load(settings, kind, name)
-        _path, source = prof.resolve(settings, kind, name)
+        if kind == "filament" and name.startswith("ams:"):
+            doc = _ams_filament_doc(name)
+            source = "ams"
+        else:
+            doc = prof.load(settings, kind, name)
+            _path, source = prof.resolve(settings, kind, name)
     except prof.ProfileError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     described = schema.describe(kind, doc)
@@ -321,6 +367,309 @@ async def model_mesh(name: str, request: Request, part: str | None = None):
     return Response(content=body, media_type="application/octet-stream", headers=headers)
 
 
+@app.get("/models/{name}/project")
+async def model_project(name: str) -> dict[str, Any]:
+    """读取已涂色/混色 3MF 的项目级颜色信息（不改变原文件）。"""
+    try:
+        return project_mod.read_meta(settings, name)
+    except project_mod.ProjectError as e:
+        raise HTTPException(400, str(e)) from e
+    except model_mod.ModelError as e:
+        raise HTTPException(404, str(e)) from e
+
+
+def _plan_base_map(plan: dict[str, Any], meta: dict[str, Any]) -> dict[int, int]:
+    raw = plan.get("base")
+    out: dict[int, int] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            try:
+                out[int(k)] = int(v)
+            except (TypeError, ValueError):
+                raise HTTPException(400, "基础色映射格式不对") from None
+        return out
+    if isinstance(raw, list):
+        for e in raw:
+            if not isinstance(e, dict):
+                continue
+            try:
+                out[int(e.get("index"))] = int(e.get("ams"))
+            except (TypeError, ValueError):
+                raise HTTPException(400, "基础色映射格式不对") from None
+        return out
+    raise HTTPException(400, "缺少基础色到 AMS 的映射")
+
+
+def _plan_mix_map(plan: dict[str, Any], meta: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    raw = plan.get("mixes")
+    plan_by: dict[int, dict[str, Any]] = {}
+    if isinstance(raw, list):
+        for e in raw:
+            if isinstance(e, dict) and e.get("index") is not None:
+                try:
+                    plan_by[int(e["index"])] = e
+                except (TypeError, ValueError):
+                    pass
+    out: dict[int, dict[str, Any]] = {}
+    for f in meta.get("filaments") or []:
+        if not f.get("mixed"):
+            continue
+        idx = int(f["index"])
+        e = plan_by.get(idx) or {}
+        out[idx] = {
+            "components": e.get("components", f.get("components") or []),
+            "ratios": e.get("ratios", f.get("ratios") or []),
+            "gradient": bool(e.get("gradient", f.get("gradient", False))),
+            "gradient_start": e.get("gradient_start", f.get("gradient_start", 0.1)),
+            "gradient_end": e.get("gradient_end", f.get("gradient_end", 0.9)),
+        }
+    return out
+
+
+def _plan_effect(plan: dict[str, Any], meta: dict[str, Any],
+                 base_map: dict[int, int]) -> dict[str, Any] | None:
+    """Parse the single-colour project "颜色效果" plan.
+
+    The first colour is always the source base filament that the model actually
+    uses; ``extra`` lists the additional AMS slots which become synthetic
+    physical components of a new mixed filament.
+    """
+    raw = plan.get("effect")
+    if not isinstance(raw, dict) or not raw:
+        return None
+    mode = str(raw.get("mode") or "none").strip().lower()
+    if mode in ("", "none", "single"):
+        return None
+    if mode not in ("mix", "gradient"):
+        raise HTTPException(400, "颜色效果只支持混色（mix）或渐变（gradient）")
+    if not meta.get("effect_supported"):
+        raise HTTPException(400, "这个 3MF 已涂色或含有多个实际颜色，暂不支持单色颜色效果")
+    used = [int(x) for x in (meta.get("used_extruders") or [])]
+    if len(used) != 1:
+        raise HTTPException(400, "这个 3MF 实际使用的耗材槽不是唯一的，暂不支持颜色效果")
+    used_idx = used[0]
+    if used_idx not in base_map:
+        raise HTTPException(400, "实际使用的基础色 %d 还没有映射 AMS 槽位" % used_idx)
+    raw_extra = raw.get("extra") or []
+    if not isinstance(raw_extra, list):
+        raise HTTPException(400, "颜色效果的额外颜色格式不对")
+    try:
+        extras = [int(x) for x in raw_extra]
+    except (TypeError, ValueError):
+        raise HTTPException(400, "颜色效果的额外颜色必须是 AMS 槽位数字") from None
+    if len(set(extras)) != len(extras):
+        raise HTTPException(400, "颜色效果的额外颜色不能重复")
+    for s in extras:
+        if s < 0 or s > 8:
+            raise HTTPException(400, "颜色效果的 AMS 槽位必须在 0-8 之间")
+    base_slot = int(base_map[used_idx])
+    if any(s == base_slot for s in extras):
+        raise HTTPException(400, "颜色效果的额外颜色不能和基础色使用同一个 AMS 槽位")
+    if mode == "gradient":
+        if len(extras) != 1:
+            raise HTTPException(400, "渐变只支持 2 种颜色（基础色 + 1 个额外色）")
+        raw_ratios = [0.5, 0.5]
+    else:
+        if len(extras) not in (1, 2):
+            raise HTTPException(400, "混色必须选择 2 或 3 种颜色")
+        raw_ratios = raw.get("ratios") or []
+        if not isinstance(raw_ratios, list):
+            raise HTTPException(400, "混色比例格式不对")
+    try:
+        ratios = [float(x) for x in raw_ratios]
+    except (TypeError, ValueError):
+        raise HTTPException(400, "混色比例必须是数字") from None
+    if len(ratios) != 1 + len(extras):
+        raise HTTPException(400, "混色比例数量必须和颜色数量一致")
+    if any(r <= 0 for r in ratios):
+        raise HTTPException(400, "混色比例必须大于 0")
+    if abs(sum(ratios) - 1.0) > 0.02:
+        raise HTTPException(400, "混色比例合计必须为 100%")
+    try:
+        gs = float(raw.get("gradient_start", 0.1))
+        ge = float(raw.get("gradient_end", 0.9))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "渐变范围必须是数字") from None
+    if mode == "gradient" and not (0 < gs < 1 and 0 < ge < 1):
+        raise HTTPException(400, "渐变底部/顶部占比必须在 1%~99% 之间")
+    return {
+        "mode": mode,
+        "extra": extras,
+        "ratios": ratios,
+        "gradient_start": gs,
+        "gradient_end": ge,
+        "used_index": used_idx,
+        "base_slot": base_slot,
+    }
+
+
+def _effect_meta(meta: dict[str, Any], effect: dict[str, Any],
+                 base_map: dict[int, int], base_docs: dict[int, dict[str, Any]],
+                 mix_map: dict[int, dict[str, Any]],
+                 extra_docs: dict[int, dict[str, Any]]) -> tuple[dict[str, Any], dict[int, int], dict[int, dict[str, Any]], dict[int, dict[str, Any]], int]:
+    filas = [dict(f) for f in meta.get("filaments") or []]
+    max_idx = max((int(f["index"]) for f in filas), default=0)
+    comps = [int(effect["used_index"])]
+    extra_ids: list[int] = []
+    for j, slot in enumerate(effect["extra"]):
+        idx = max_idx + 1 + j
+        doc = extra_docs[int(slot)]
+        colour = doc.get("filament_colour")
+        colour = colour[0] if isinstance(colour, (list, tuple)) and colour else (colour or "#808080")
+        ftype = doc.get("filament_type")
+        ftype = ftype[0] if isinstance(ftype, (list, tuple)) and ftype else (ftype or "")
+        filas.append({
+            "index": idx,
+            "name": "效果色 %d" % (j + 2),
+            "color": str(colour),
+            "type": str(ftype),
+            "mixed": False,
+        })
+        base_map[idx] = int(slot)
+        base_docs[idx] = doc
+        extra_ids.append(idx)
+        comps.append(idx)
+    virtual_idx = max_idx + 1 + len(effect["extra"])
+    gradient = effect["mode"] == "gradient"
+    ratios = [0.5, 0.5] if gradient else list(effect["ratios"])
+    filas.append({
+        "index": virtual_idx,
+        "name": "颜色效果",
+        "color": "#808080",
+        "type": "",
+        "mixed": True,
+        "components": comps,
+        "ratios": ratios,
+        "gradient": gradient,
+        "gradient_start": effect.get("gradient_start", 0.1),
+        "gradient_end": effect.get("gradient_end", 0.9),
+    })
+    mix_map = dict(mix_map)
+    mix_map[virtual_idx] = {
+        "components": comps,
+        "ratios": ratios,
+        "gradient": gradient,
+        "gradient_start": effect.get("gradient_start", 0.1),
+        "gradient_end": effect.get("gradient_end", 0.9),
+    }
+    meta2 = dict(meta)
+    meta2["filaments"] = filas
+    meta2["filament_count"] = len(filas)
+    meta2["base_count"] = int(meta.get("base_count") or 0) + len(effect["extra"])
+    meta2["mixed_count"] = int(meta.get("mixed_count") or 0) + 1
+    return meta2, base_map, base_docs, mix_map, virtual_idx
+
+
+@app.post("/project/slice", status_code=202)
+async def project_slice(payload: dict = Body(default={})) -> JSONResponse:
+    """直接切一个来源 3MF：保留几何/涂色/盘布局，只替换耗材与叠色设置。"""
+    name = str(payload.get("file") or "")
+    machine = str(payload.get("machine") or "")
+    process = str(payload.get("process") or "")
+    plan = payload.get("plan") if isinstance(payload.get("plan"), dict) else {}
+    if not name or not machine or not process:
+        raise HTTPException(400, "要选 3MF、机器和工艺配置")
+    try:
+        plate = int(payload.get("plate") or 1)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "盘号不对") from None
+    try:
+        meta = project_mod.read_meta(settings, name)
+    except project_mod.ProjectError as e:
+        raise HTTPException(400, str(e)) from e
+    except model_mod.ModelError as e:
+        raise HTTPException(404, str(e)) from e
+    plates = {int(p["id"]) for p in meta.get("plates") or []}
+    if plates and plate not in plates:
+        raise HTTPException(400, "这个 3MF 没有 %s 号盘" % plate)
+
+    try:
+        machine_doc = prof.load(settings, "machine", machine)
+        process_doc = prof.load(settings, "process", process)
+    except prof.ProfileError as e:
+        raise HTTPException(400, str(e)) from e
+    if "h3c" not in machine.lower() and "H3C" not in json.dumps(machine_doc, ensure_ascii=False):
+        raise HTTPException(400, "直接项目叠色目前只支持 H3C 机型")
+    cfg = load_printer()
+    if not _is_bambu(cfg):
+        raise HTTPException(400, "叠色项目的 AMS 映射需要拓竹打印机配置")
+    try:
+        rep = bambu._report(cfg, timeout=6.0)
+    except printer_mod.PrinterError as e:
+        raise HTTPException(400, "读不到打印机/AMS 状态：%s" % e) from e
+
+    base_map = _plan_base_map(plan, meta)
+    mix_map = _plan_mix_map(plan, meta)
+    effect = _plan_effect(plan, meta, base_map)
+    base_ids = [int(f["index"]) for f in meta["filaments"] if not f.get("mixed")]
+    docs_by_index: dict[int, dict[str, Any]] = {}
+    doc_by_slot: dict[int, dict[str, Any]] = {}
+    for idx in base_ids:
+        if idx not in base_map:
+            raise HTTPException(400, "基础色 %d 还没有映射 AMS 槽位" % idx)
+        slot = int(base_map[idx])
+        if slot not in doc_by_slot:
+            try:
+                doc_by_slot[slot] = _ams_filament_doc("ams:%d" % slot, rep=rep, cfg=cfg)
+            except prof.ProfileError as e:
+                raise HTTPException(400, "基础色 %d 映射的 AMS %d 号槽不可用：%s" % (idx, slot, e)) from e
+        docs_by_index[idx] = doc_by_slot[slot]
+    effective_meta = meta
+    extruder_remap = None
+    if effect:
+        extra_docs: dict[int, dict[str, Any]] = {}
+        for slot in effect["extra"]:
+            if slot not in doc_by_slot:
+                try:
+                    doc_by_slot[slot] = _ams_filament_doc("ams:%d" % slot, rep=rep, cfg=cfg)
+                except prof.ProfileError as e:
+                    raise HTTPException(400, "颜色效果选用的 AMS %d 号槽不可用：%s" % (slot, e)) from e
+            extra_docs[slot] = doc_by_slot[slot]
+        effective_meta, base_map, docs_by_index, mix_map, extruder_remap = _effect_meta(
+            meta, effect, base_map, docs_by_index, mix_map, extra_docs)
+    try:
+        built = project_mod.build_project(effective_meta, base_map, docs_by_index, mix_map)
+    except project_mod.ProjectError as e:
+        raise HTTPException(400, str(e)) from e
+
+    try:
+        src_path = model_mod.path_of(settings, name)
+    except model_mod.ModelError as e:
+        raise HTTPException(404, str(e)) from e
+
+    work = Path(tempfile.mkdtemp(prefix="proj-", dir=str(_tmp_dir())))
+    prepared = work / "source.3mf"
+    try:
+        project_mod.prepare_source(src_path, prepared, built["settings"],
+                                   extruder_remap=extruder_remap)
+    except Exception as e:  # noqa: BLE001
+        shutil.rmtree(work, ignore_errors=True)
+        raise HTTPException(400, "准备项目 3MF 失败：%s" % e) from e
+
+    proj_marker = {
+        "file": name, "plate": plate, "filament_count": effective_meta["filament_count"],
+        "base": {str(k): v for k, v in base_map.items()},
+        "base_count": effective_meta["base_count"], "mixed_count": effective_meta["mixed_count"],
+        "ams_mapping": built["ams_mapping"], "ams_mapping2": built["ams_mapping2"],
+        "effect": effect["mode"] if effect else None,
+    }
+    ov = {"__slice_plate": plate, "__allow_newer": True, "__allow_mix_temp": True,
+          "__project": proj_marker}
+    if plate != 1:
+        # plates copied from another printer model can sit off this bed; let the
+        # slicer place those secondary plates.  Plate 1 keeps its original layout.
+        ov["__arrange"] = "1"
+    docs = {"machine": machine_doc, "process": process_doc, "filaments": built["docs"]}
+    if effect:
+        label = "颜色效果 %s" % ("混色" if effect["mode"] == "mix" else "渐变")
+    else:
+        label = "叠色项目 %d 色 / %d 混合" % (meta["base_count"], meta["mixed_count"])
+    job = manager.submit(prepared, name, machine, process, label, docs, ov)
+    shutil.rmtree(work, ignore_errors=True)
+    return JSONResponse(status_code=202, content={"job_id": job.id, "status": job.status,
+                                                  "poll": "/jobs/%s" % job.id})
+
+
 @app.delete("/models/{name}")
 async def model_delete(name: str) -> dict[str, str]:
     try:
@@ -342,6 +691,67 @@ async def plate_arrange(payload: dict = Body(...)) -> dict[str, Any]:
                                          meshes=meshes)}
 
 
+# AMS 3H 托盘（tray_info_idx）→ 已展平的 H3C 耗材 profile
+_H3C_TRAY_PROFILE = {
+    "GFA00": "h3c-ams-pla-basic",
+    "GFA20": "h3c-ams-pla-palette",
+    "GFA19": "h3c-ams-pla-pure",
+    "GFA06": "h3c-ams-pla-silk-plus",
+    "GFL99": "h3c-ams-pla-generic",
+    "GFG99": "h3c-ams-petg-generic",
+    "GFG50": "h3c-ams-petg-cf",
+}
+_H3C_MAT_PROFILE = {
+    "PLA": "h3c-ams-pla-generic",
+    "PLA-CF": "h3c-ams-pla-cf",
+    "PETG": "h3c-ams-petg-generic",
+    "PETG-CF": "h3c-ams-petg-cf",
+    "ABS": "h3c-ams-abs-generic",
+    "ASA": "h3c-ams-asa-generic",
+    "TPU": "h3c-ams-tpu-generic",
+}
+
+
+def _ams_filament_doc(token: str, rep: dict | None = None,
+                      cfg: dict | None = None) -> dict:
+    """把摆盘页选的 AMS 槽位（'ams:N'）解析成 H3C 耗材 profile，并带上 AMS 的实际颜色。"""
+    try:
+        slot = int(str(token).split(":", 1)[1])
+    except (IndexError, ValueError):
+        raise prof.ProfileError("AMS 耗材名字不对: %r" % token) from None
+    if cfg is None:
+        cfg = load_printer()
+    if not _is_bambu(cfg):
+        raise prof.ProfileError("AMS 槽位只有拓竹打印机可用")
+    if rep is None:
+        try:
+            rep = bambu._report(cfg, timeout=4.0)
+        except printer_mod.PrinterError as e:
+            raise prof.ProfileError("读不到 AMS 状态：%s" % e) from e
+    info = bambu._ams_info(rep) or {}
+    tray = next((s for s in (info.get("slots") or []) if int(s.get("index", -1)) == slot), None)
+    if tray is None or tray.get("empty"):
+        raise prof.ProfileError("AMS 3H 的 %d 号打印头没有耗材" % slot)
+    name = _H3C_TRAY_PROFILE.get(str(tray.get("info") or ""))
+    material = str(tray.get("material") or "").upper()
+    if not name:
+        name = _H3C_MAT_PROFILE.get(material) or _H3C_MAT_PROFILE.get("PLA" if material.startswith("PLA") else "")
+    if not name:
+        raise prof.ProfileError("AMS 3H 的 %s 耗材还没有对应的 H3C 切片配置" % (tray.get("material") or "?"))
+    doc = prof.load(settings, "filament", name)
+    if tray.get("color"):
+        doc["filament_colour"] = [tray["color"]]
+    if tray.get("material"):
+        doc["filament_type"] = [tray["material"]]
+    return doc
+
+
+def _filament_doc(name: str) -> dict:
+    if str(name).startswith("ams:"):
+        return _ams_filament_doc(name)
+    return prof.load(settings, "filament", name)
+
+
 def _shrinks_of(payload: dict) -> list[tuple[float, float]]:
     """本次切片会让每个槽放大多少（收缩率补偿；100% → 1.0）。"""
     names = payload.get("filaments") or []
@@ -350,7 +760,7 @@ def _shrinks_of(payload: dict) -> list[tuple[float, float]]:
     docs: list[dict] = []
     for n in list(names)[:8]:
         try:
-            docs.append(prof.load(settings, "filament", n) if n else {})
+            docs.append(_filament_doc(n) if n else {})
         except prof.ProfileError:
             docs.append({})
     return plate_mod.shrink_of(docs, payload.get("overrides") or {})
@@ -472,6 +882,188 @@ def _meshes(objects: list[dict]) -> dict[str, Any]:
     return out
 
 
+def _first_doc_value(v: Any, default: str = "") -> str:
+    if isinstance(v, (list, tuple)):
+        return str(v[0]) if v else default
+    return str(v) if v is not None else default
+
+
+def _plate_effect_spec(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise HTTPException(400, "颜色效果配置格式不对")
+    mode = str(raw.get("mode") or "").strip().lower()
+    if mode not in ("mix", "gradient"):
+        raise HTTPException(400, "颜色效果只支持混色或渐变色")
+    raw_comps = raw.get("components") or []
+    if not isinstance(raw_comps, list):
+        raise HTTPException(400, "颜色效果的组件格式不对")
+    try:
+        comps = [int(x) for x in raw_comps]
+    except (TypeError, ValueError):
+        raise HTTPException(400, "颜色效果的组件必须是 AMS 槽位数字") from None
+    if len(set(comps)) != len(comps):
+        raise HTTPException(400, "颜色效果的组件不能重复")
+    if any(c < 0 or c > 8 for c in comps):
+        raise HTTPException(400, "颜色效果的 AMS 槽位必须在 0-8 之间")
+    if mode == "gradient":
+        if len(comps) != 2:
+            raise HTTPException(400, "渐变色必须选择正好 2 个 AMS 槽位")
+        ratios = [0.5, 0.5]
+    else:
+        if len(comps) not in (2, 3):
+            raise HTTPException(400, "混色必须选择 2 或 3 个 AMS 槽位")
+        raw_ratios = raw.get("ratios") or []
+        if not isinstance(raw_ratios, list):
+            raise HTTPException(400, "混色比例格式不对")
+        try:
+            ratios = [float(x) for x in raw_ratios]
+        except (TypeError, ValueError):
+            raise HTTPException(400, "混色比例必须是数字") from None
+        if len(ratios) != len(comps):
+            raise HTTPException(400, "混色比例数量必须和颜色数量一致")
+        if any(r <= 0 for r in ratios) or abs(sum(ratios) - 1.0) > 0.02:
+            raise HTTPException(400, "混色比例必须大于 0 且合计 100%")
+    try:
+        gs = float(raw.get("gradient_start", 0.1))
+        ge = float(raw.get("gradient_end", 0.9))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "渐变范围必须是数字") from None
+    if mode == "gradient" and not (0 < gs < 1 and 0 < ge < 1):
+        raise HTTPException(400, "渐变底部/顶部占比必须在 1%~99% 之间")
+    return {"mode": mode, "components": comps, "ratios": ratios,
+            "gradient_start": gs, "gradient_end": ge}
+
+
+def _plate_effect_plan(filaments: list[str], effects: dict[str, Any],
+                       objects: list[dict[str, Any]], doc_loader) -> dict[str, Any] | None:
+    """Build effective filament docs/objects for plate-level colour-effect filaments."""
+    effect_tokens = [f for f in filaments if isinstance(f, str) and f.startswith("effect:")]
+    if not effect_tokens:
+        return None
+    if not isinstance(effects, dict):
+        raise HTTPException(400, "缺少颜色效果配置")
+    specs: dict[str, dict[str, Any]] = {}
+    for token in effect_tokens:
+        specs[token] = _plate_effect_spec(effects.get(token))
+
+    eff_docs: list[dict[str, Any]] = []
+    slots: list[int | None] = []
+    virtual_flags: list[bool] = []
+    virtual_specs: list[dict[str, Any]] = []
+    old_to_new: dict[int, int] = {}
+    for i, token in enumerate(filaments, start=1):
+        if isinstance(token, str) and token.startswith("effect:"):
+            spec = specs[token]
+            comp_docs: list[dict[str, Any]] = []
+            comp_ids: list[int] = []
+            for slot in spec["components"]:
+                doc = doc_loader("ams:%d" % slot)
+                comp_ids.append(len(eff_docs) + 1)
+                comp_docs.append(doc)
+                eff_docs.append(doc)
+                slots.append(int(slot))
+                virtual_flags.append(False)
+            mats = {_first_doc_value(d.get("filament_type"), "").upper() for d in comp_docs}
+            if len(mats) > 1:
+                raise HTTPException(400, "颜色效果的所有 AMS 耗材必须是同一种材料：%s" % " / ".join(sorted(mats)))
+            comp_colours = [_first_doc_value(d.get("filament_colour"), "#808080") for d in comp_docs]
+            weights = [0.5, 0.5] if spec["mode"] == "gradient" else spec["ratios"]
+            blend = project_mod.blend_hex(comp_colours, weights)
+            vdoc = dict(comp_docs[0])
+            vdoc["filament_colour"] = [blend]
+            vdoc["filament_type"] = [_first_doc_value(comp_docs[0].get("filament_type"), "PLA")]
+            vdoc["name"] = "颜色效果"
+            eff_docs.append(vdoc)
+            slots.append(None)
+            virtual_flags.append(True)
+            vidx = len(eff_docs)
+            old_to_new[i] = vidx
+            virtual_specs.append({
+                "index": vidx,
+                "components": comp_ids,
+                "ratios": spec["ratios"],
+                "gradient": spec["mode"] == "gradient",
+                "gradient_start": spec["gradient_start"],
+                "gradient_end": spec["gradient_end"],
+            })
+        else:
+            doc = doc_loader(str(token))
+            eff_docs.append(doc)
+            slots.append(None)
+            virtual_flags.append(False)
+            old_to_new[i] = len(eff_docs)
+            if isinstance(token, str) and token.startswith("ams:"):
+                try:
+                    slots[-1] = int(token.split(":", 1)[1])
+                except (IndexError, ValueError):
+                    pass
+
+    eff_objects: list[dict[str, Any]] = []
+    for o in objects:
+        if not isinstance(o, dict):
+            continue
+        oo = dict(o)
+        try:
+            old = int(oo.get("extruder") or 1)
+        except (TypeError, ValueError):
+            old = 1
+        new = old_to_new.get(old)
+        if new is None:
+            raise HTTPException(400, "对象 %s 指定的耗材槽不存在" % (oo.get("name") or oo.get("file") or old))
+        oo["extruder"] = new
+        eff_objects.append(oo)
+
+    total = len(eff_docs)
+    is_mixed = ["0"] * total
+    comps_arr = [""] * total
+    ratios_arr = [""] * total
+    grad_arr = ["0"] * total
+    range_arr = [""] * total
+    curve_arr = [""] * total
+    per_part_arr = ["0"] * total
+    for vs in virtual_specs:
+        j = vs["index"] - 1
+        is_mixed[j] = "1"
+        comps_arr[j] = ",".join(str(c) for c in vs["components"])
+        if vs["gradient"]:
+            ratios_arr[j] = "0.5000,0.5000"
+            grad_arr[j] = "1"
+            range_arr[j] = "%.4f,%.4f" % (vs["gradient_start"], vs["gradient_end"])
+        else:
+            ratios_arr[j] = ",".join("%.4f" % r for r in vs["ratios"])
+    project_extra = {
+        "filament_is_mixed": is_mixed,
+        "filament_mixed_components": comps_arr,
+        "filament_mixed_sublayer_ratios": ratios_arr,
+        "filament_mixed_gradient": grad_arr,
+        "filament_mixed_gradient_range": range_arr,
+        "filament_mixed_gradient_curve": curve_arr,
+        "filament_mixed_gradient_per_part": per_part_arr,
+        "enable_mixed_color_sublayer": "1",
+        "filament_map_mode": "Nozzle Manual",
+    }
+    ams_mapping: list[int] = []
+    ams_mapping2: list[dict[str, int]] = []
+    for slot, virt in zip(slots, virtual_flags):
+        if virt:
+            ams_mapping.append(-1)
+            ams_mapping2.append({"ams_id": 255, "slot_id": 255})
+        elif slot is not None:
+            ams_mapping.append(28 + int(slot))
+            ams_mapping2.append({"ams_id": 32, "slot_id": int(slot)})
+        else:
+            # H3C plate effects only use AMS trays; non-AMS normal tokens are unsupported here.
+            raise HTTPException(400, "颜色效果摆盘目前只支持 AMS 耗材")
+    return {
+        "docs": eff_docs,
+        "objects": eff_objects,
+        "project_extra": project_extra,
+        "ams_mapping": ams_mapping,
+        "ams_mapping2": ams_mapping2,
+        "filament_count": total,
+    }
+
+
 @app.post("/plate/slice", status_code=202)
 async def plate_slice(payload: dict = Body(...)) -> JSONResponse:
     machine = payload.get("machine") or ""
@@ -479,24 +1071,57 @@ async def plate_slice(payload: dict = Body(...)) -> JSONResponse:
     filaments = payload.get("filaments") or ([payload["filament"]] if payload.get("filament") else [])
     objects = payload.get("objects") or []
     overrides = payload.get("overrides") or {}
+    effects = payload.get("effects") or {}
     if not machine or not process:
         raise HTTPException(400, "要选机器和工艺配置")
     if not isinstance(overrides, dict):
         raise HTTPException(400, "overrides 必须是对象")
+    has_effect = any(isinstance(f, str) and f.startswith("effect:") for f in filaments)
+    project_extra = None
+    effect_loader = None
+    if has_effect:
+        if "h3c" not in machine.lower():
+            raise HTTPException(400, "颜色效果耗材目前只支持 H3C 机型")
+        cfg = load_printer()
+        if not _is_bambu(cfg):
+            raise HTTPException(400, "颜色效果耗材需要拓竹打印机/AMS")
+        try:
+            rep = bambu._report(cfg, timeout=6.0)
+        except printer_mod.PrinterError as e:
+            raise HTTPException(400, "读不到 AMS 状态：%s" % e) from e
+        cache: dict[str, dict[str, Any]] = {}
+
+        def effect_loader(token: str) -> dict[str, Any]:
+            if token in cache:
+                return cache[token]
+            if token.startswith("ams:"):
+                doc = _ams_filament_doc(token, rep=rep, cfg=cfg)
+            else:
+                doc = _filament_doc(token)
+            cache[token] = doc
+            return doc
 
     try:
         docs = {
             "machine": prof.load(settings, "machine", machine),
             "process": prof.load(settings, "process", process),
-            "filaments": [prof.load(settings, "filament", f) for f in filaments if f],
+            "filaments": [],
         }
+        if has_effect:
+            plan = _plate_effect_plan(filaments, effects, objects, effect_loader)
+            docs["filaments"] = plan["docs"]
+            objects = plan["objects"]
+            project_extra = plan["project_extra"]
+        else:
+            docs["filaments"] = [_filament_doc(f) for f in filaments if f]
     except prof.ProfileError as e:
         raise HTTPException(400, str(e)) from e
 
     work = Path(tempfile.mkdtemp(prefix="plate-", dir=str(_tmp_dir())))
     try:
         built = plate_mod.build(settings, model_mod, objects, work / "plate.3mf",
-                                filaments=docs["filaments"], overrides=overrides)
+                                filaments=docs["filaments"], overrides=overrides,
+                                project_extra=project_extra)
     except plate_mod.PlateError as e:
         shutil.rmtree(work, ignore_errors=True)
         raise HTTPException(400, str(e)) from e
@@ -505,8 +1130,20 @@ async def plate_slice(payload: dict = Body(...)) -> JSONResponse:
         raise HTTPException(400, "拼装 3MF 失败：%s" % e) from e
 
     label = "plate(%d)" % len(objects)
+    job_overrides = dict(overrides)
+    if has_effect:
+        marker = {
+            "file": label + ".3mf",
+            "plate": 1,
+            "filament_count": plan["filament_count"],
+            "ams_mapping": plan["ams_mapping"],
+            "ams_mapping2": plan["ams_mapping2"],
+            "color_effect": True,
+        }
+        job_overrides["__project"] = marker
+        job_overrides["__allow_mix_temp"] = True
     job = manager.submit(work / "plate.3mf", label + ".3mf", machine, process,
-                         ",".join(filaments) or None, docs, overrides)
+                         ",".join(filaments) or None, docs, job_overrides)
     job.summary["plate"] = {"objects": len(objects), "bytes": built["bytes"],
                             "extruders": built["extruders_used"]}
     shutil.rmtree(work, ignore_errors=True)
@@ -540,7 +1177,7 @@ async def slice_model(
         docs = {
             "machine": prof.load(settings, "machine", machine),
             "process": prof.load(settings, "process", process),
-            "filament": prof.load(settings, "filament", filament) if filament else None,
+            "filament": _filament_doc(filament) if filament else None,
         }
     except prof.ProfileError as e:
         raise HTTPException(400, str(e)) from e
@@ -618,7 +1255,12 @@ async def job_log(job_id: str):
 @app.get("/jobs/{job_id}/preview")
 async def job_preview(job_id: str, request: Request):
     """层表（层高、段数、字节偏移、每类区间、包围盒）。>1KB 时按需 gzip。"""
-    index = _preview_index(job_id)
+    job = manager.get(job_id)
+    if job is None:
+        raise HTTPException(404, "没有这个任务")
+    index = dict(_preview_index(job_id))
+    index["tool_colors"] = _job_tool_colors(job)
+    index["effect"] = _job_effect(job)
     body = json.dumps(index, ensure_ascii=False, separators=(",", ":")).encode()
     headers = {"Vary": "Accept-Encoding", "Cache-Control": "public, max-age=3600"}
     if "gzip" in request.headers.get("accept-encoding", "") and len(body) > 1024:
@@ -756,28 +1398,66 @@ def load_printer() -> dict[str, Any]:
 async def printer_get() -> dict[str, Any]:
     cfg = load_printer()
     has_key = bool(cfg.get("api_key"))
-    return {**cfg, "api_key": "***" if has_key else "", "configured": has_key or bool(cfg.get("url"))}
+    has_code = bool(cfg.get("access_code"))
+    if _is_bambu(cfg):
+        configured = bool(cfg.get("url") and cfg.get("serial") and has_code)
+    else:
+        configured = has_key or bool(cfg.get("url"))
+    return {**cfg, "api_key": "***" if has_key else "",
+            "access_code": "***" if has_code else "", "configured": configured}
 
 
 @app.put("/printer")
 async def printer_put(payload: dict = Body(...)) -> dict[str, Any]:
     cfg = load_printer()
-    for key in ("url", "name", "upload_dir"):
+    for key in ("url", "name", "upload_dir", "type", "serial"):
         if key in payload:
             cfg[key] = str(payload[key]).strip()
-    if payload.get("api_key") not in (None, "", "***"):
-        cfg["api_key"] = str(payload["api_key"]).strip()
+    for key in ("api_key", "access_code"):
+        if payload.get(key) not in (None, "", "***"):
+            cfg[key] = str(payload[key]).strip()
+    for key in ("ftp_port", "mqtt_port"):
+        if payload.get(key) not in (None, ""):
+            try:
+                cfg[key] = int(payload[key])
+            except (TypeError, ValueError) as e:
+                raise HTTPException(400, "%s 必须是数字" % key) from e
+    if payload.get("ams_slot") not in (None, ""):
+        try:
+            v = int(payload["ams_slot"])
+        except (TypeError, ValueError) as e:
+            raise HTTPException(400, "ams_slot 必须是数字") from e
+        if not 0 <= v <= 8:
+            raise HTTPException(400, "ams_slot 范围 0-8")
+        cfg["ams_slot"] = v
     _printer_cfg_path().write_text(json.dumps(cfg, ensure_ascii=False, indent=1),
                                    encoding="utf-8")
-    return {**cfg, "api_key": "***" if cfg.get("api_key") else ""}
+    return {**cfg, "api_key": "***" if cfg.get("api_key") else "",
+            "access_code": "***" if cfg.get("access_code") else ""}
 
 
 @app.post("/printer/test")
 async def printer_test() -> dict[str, Any]:
+    cfg = load_printer()
     try:
-        return printer_mod.ping(load_printer())
+        return bambu.ping(cfg) if _is_bambu(cfg) else printer_mod.ping(cfg)
     except printer_mod.PrinterError as e:
         raise HTTPException(502, str(e)) from e
+
+
+def _gcode_nozzle_map(path: Path) -> list[int] | None:
+    """从切好的 gcode 配置块读 filament_nozzle_map（H3C 的 filament→热端映射）。"""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("; filament_nozzle_map = "):
+                    raw = line.split("=", 1)[1].strip()
+                    return [int(x.strip()) for x in raw.split(",") if x.strip() != ""]
+                if line.startswith("; EXECUTABLE_BLOCK_START"):
+                    break
+    except (OSError, ValueError):
+        return None
+    return None
 
 
 @app.post("/jobs/{job_id}/print")
@@ -791,11 +1471,78 @@ async def job_print(job_id: str, payload: dict = Body(default={})) -> dict[str, 
     cfg = load_printer()
     remote_name = payload.get("filename") or (
         "%s-%s.gcode" % (Path(job.model_name).stem, job.id))
+    src = Path(job.gcode_path)
+    is_h3c = "h3c" in (job.machine or "").lower()
+    if is_h3c and not _is_bambu(cfg):
+        raise HTTPException(409, "这个任务是为 H3C 切的，但当前打印机配置不是拓竹；请检查打印机设置。")
+    if _is_bambu(cfg) and not is_h3c:
+        raise HTTPException(409, "当前打印机配置是拓竹，但任务不是 H3C 机型切的；请在摆盘页选 H3C 后重新切片。")
+    tokens = [x.strip() for x in str(job.filament or "").split(",") if x.strip()]
+    ams_tokens = [x for x in tokens if x.startswith("ams:")]
+    proj = job.overrides.get("__project") if isinstance(job.overrides, dict) else None
+    force_slot: int | None = None
+    force_mapping: list[int] | None = None
+    force_mapping2: list[dict[str, int]] | None = None
+    if is_h3c and _is_bambu(cfg):
+        gm = _gcode_nozzle_map(src)
+        if gm is None:
+            raise HTTPException(409, "切片结果里没有热端映射（filament_nozzle_map）；请重新切片。")
+        if proj:
+            # Direct-3MF 多色/叠色项目：按 project filament 全量发送映射
+            try:
+                force_mapping = [int(x) for x in proj.get("ams_mapping") or []]
+                force_mapping2 = list(proj.get("ams_mapping2") or [])
+            except (TypeError, ValueError):
+                raise HTTPException(400, "叠色项目的 AMS 映射数据坏了") from None
+            if not force_mapping or len(force_mapping) != len(gm):
+                raise HTTPException(409, "切片文件的热端映射数量与叠色项目的耗材数量不一致；请重新切片。")
+        else:
+            if len(gm) > 1 or len(tokens) > 1:
+                raise HTTPException(409, "H3C 多色打印的 AMS 映射还没打通，暂时只支持单色切片。")
+            if ams_tokens:
+                try:
+                    slot = int(ams_tokens[0].split(":", 1)[1])
+                except (IndexError, ValueError):
+                    raise HTTPException(400, "AMS 耗材标记坏了：%r" % ams_tokens[0]) from None
+            else:
+                # 老任务/未带 ams: 标记的切片：打印页没有指定就按配置里的默认槽
+                raw_slot = payload.get("ams_slot")
+                if raw_slot in (None, ""):
+                    raw_slot = cfg.get("ams_slot", 0)
+                try:
+                    slot = int(raw_slot)
+                except (TypeError, ValueError):
+                    raise HTTPException(400, "ams_slot 必须是数字") from None
+            if ams_tokens and payload.get("ams_slot") not in (None, ""):
+                try:
+                    pslot = int(payload["ams_slot"])
+                except (TypeError, ValueError):
+                    raise HTTPException(400, "ams_slot 必须是数字") from None
+                if pslot != slot:
+                    raise HTTPException(409, "打印页选的 AMS 槽位与切片时的 AMS 槽位不一致；请重新切片。")
+            force_slot = slot
+    # H3C：优先上传切片时导出的完整 3mf（带 slice_info/喷头映射），否则退回 gcode 打包
+    tmf = src.parent / "plate.3mf"
+    upload_src = tmf if (is_h3c and tmf.is_file()) else src
     try:
-        up = printer_mod.upload(cfg, Path(job.gcode_path), remote_name)
+        up = bambu.upload(cfg, upload_src, remote_name,
+                          model_id="N10" if is_h3c else None) if _is_bambu(cfg) \
+            else printer_mod.upload(cfg, src, remote_name)
         result: dict[str, Any] = {"uploaded": up, "started": False}
         if payload.get("start"):
-            result["start"] = printer_mod.start(cfg, up["path"])
+            if _is_bambu(cfg):
+                try:
+                    plate_no = int(((job.overrides or {}).get("__slice_plate")) or 1)
+                except (TypeError, ValueError):
+                    plate_no = 1
+                result["start"] = bambu.start(cfg, up["path"], Path(job.model_name).stem,
+                                              ams_slot=force_slot if force_slot is not None
+                                              else payload.get("ams_slot"),
+                                              ams_mapping=force_mapping,
+                                              ams_mapping2=force_mapping2,
+                                              plate=plate_no)
+            else:
+                result["start"] = printer_mod.start(cfg, up["path"])
             result["started"] = True
             # 记下「正在打印哪个任务」，打印结束后对账用（见 /spools/sync）
             ledger.set_pending(job.id, up["path"])
@@ -809,7 +1556,7 @@ async def job_print(job_id: str, payload: dict = Body(default={})) -> dict[str, 
 @app.get("/printer/live")
 async def printer_live() -> dict[str, Any]:
     try:
-        return moonraker.live(load_printer())
+        return _live(load_printer())
     except printer_mod.PrinterError as e:
         raise HTTPException(502, str(e)) from e
 
@@ -817,8 +1564,11 @@ async def printer_live() -> dict[str, Any]:
 @app.post("/printer/gcode")
 async def printer_gcode(payload: dict = Body(...)) -> dict[str, Any]:
     script = str(payload.get("script") or "")
+    cfg = load_printer()
+    if _is_bambu(cfg):
+        raise HTTPException(400, "拓竹打印机暂不支持直接发 G-code")
     try:
-        res = moonraker.gcode(load_printer(), script)
+        res = moonraker.gcode(cfg, script)
         return {"ok": True, "result": res}
     except printer_mod.PrinterError as e:
         raise HTTPException(502, str(e)) from e
@@ -830,9 +1580,12 @@ async def printer_temps(payload: dict = Body(...)) -> dict[str, Any]:
     extruders = payload.get("extruders")
     if extruders is not None and not isinstance(extruders, list):
         raise HTTPException(400, "extruders 必须是数组")
+    cfg = load_printer()
+    if _is_bambu(cfg):
+        raise HTTPException(400, "拓竹打印机暂不支持手动控温")
     try:
         res = moonraker.set_temps(
-            load_printer(),
+            cfg,
             bed=None if bed is None else float(bed),
             extruders=[None if v is None else float(v) for v in (extruders or [])],
         )
@@ -845,8 +1598,11 @@ async def printer_temps(payload: dict = Body(...)) -> dict[str, Any]:
 
 @app.post("/printer/jog")
 async def printer_jog(payload: dict = Body(...)) -> dict[str, Any]:
+    cfg = load_printer()
+    if _is_bambu(cfg):
+        raise HTTPException(400, "拓竹打印机暂不支持手动移动")
     try:
-        res = moonraker.jog(load_printer(), str(payload.get("axis") or ""),
+        res = moonraker.jog(cfg, str(payload.get("axis") or ""),
                             float(payload.get("delta") or 0),
                             float(payload.get("feedrate") or 3000))
         return {"ok": True, "result": res}
@@ -859,16 +1615,22 @@ async def printer_jog(payload: dict = Body(...)) -> dict[str, Any]:
 @app.post("/printer/action")
 async def printer_action(payload: dict = Body(...)) -> dict[str, Any]:
     name = str(payload.get("action") or "")
+    cfg = load_printer()
     try:
-        return {"ok": True, "result": moonraker.action(load_printer(), name)}
+        if _is_bambu(cfg):
+            return {"ok": True, "result": bambu.action(cfg, name)}
+        return {"ok": True, "result": moonraker.action(cfg, name)}
     except printer_mod.PrinterError as e:
         raise HTTPException(502, str(e)) from e
 
 
 @app.get("/printer/history")
 async def printer_history(limit: int = 10) -> dict[str, Any]:
+    cfg = load_printer()
     try:
-        return {"jobs": moonraker.history(load_printer(), max(1, min(limit, 100)))}
+        if _is_bambu(cfg):
+            return {"jobs": bambu.history(cfg, max(1, min(limit, 100)))}
+        return {"jobs": moonraker.history(cfg, max(1, min(limit, 100)))}
     except printer_mod.PrinterError as e:
         raise HTTPException(502, str(e)) from e
 
@@ -1144,6 +1906,123 @@ def _read_layer(bin_path: Path, ly: dict, wanted: set[int] | None,
         return b"", 0
     return _pack_interleaved(b"".join(pos_parts), b"".join(type_parts),
                              b"".join(area_parts), b"".join(attr_parts), count), count
+
+
+def _job_tool_colors(job) -> list[str]:
+    """每个 G-code 工具号对应的实际耗材颜色。
+
+    摆盘/直接项目的工具号从 0 开始，依次对应 job 的 filament_1..N.json。
+    对混色/渐变任务，T1/T2 就是 AMS 里的物理组件；virtual 槽只存在于
+    project_settings，不会成为 G-code 工具。返回 hex 数组给 viewer 按工具号着色。
+    """
+    wd = Path(job.work_dir)
+    by_idx: dict[int, str] = {}
+    for p in wd.glob("filament_*.json"):
+        try:
+            n = int(p.stem.split("_", 1)[1])
+        except (IndexError, ValueError):
+            continue
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        raw = doc.get("filament_colour")
+        if isinstance(raw, (list, tuple)):
+            raw = raw[0] if raw else ""
+        color = str(raw or "").strip()
+        if color:
+            by_idx[n] = color
+    if not by_idx:
+        return []
+    return [by_idx.get(i, "") for i in range(1, max(by_idx) + 1)]
+
+
+def _ps_bool(v: Any) -> bool:
+    return str(v).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _job_effect(job) -> dict[str, Any] | None:
+    """返回该任务颜色效果（混色/Z 渐变）的虚拟耗材配置；没有则 None。
+
+    3MF 的 project_settings 里虚拟槽有：
+      filament_is_mixed / filament_mixed_components /
+      filament_mixed_sublayer_ratios / filament_mixed_gradient /
+      filament_mixed_gradient_range
+    components 是 1 基工程耗材号，对应 G-code T = components - 1。
+    viewer 的“颜色效果”按层把组件色按比例合成，避免肉眼只看到 T1/T2 硬切。
+    """
+    ps = None
+    for rel in ("out/plate.3mf", "model.3mf"):
+        path = Path(job.work_dir) / rel
+        if not path.is_file():
+            continue
+        try:
+            with zipfile.ZipFile(path) as zf:
+                raw = zf.read("Metadata/project_settings.config")
+            ps = json.loads(raw)
+            break
+        except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+            continue
+    if not isinstance(ps, dict):
+        return None
+    mixed = ps.get("filament_is_mixed") or []
+    comps_arr = ps.get("filament_mixed_components") or []
+    ratios_arr = ps.get("filament_mixed_sublayer_ratios") or []
+    grad_arr = ps.get("filament_mixed_gradient") or []
+    range_arr = ps.get("filament_mixed_gradient_range") or []
+    colours = ps.get("filament_colour") or []
+    if not isinstance(mixed, (list, tuple)):
+        return None
+    for i, raw_mixed in enumerate(mixed):
+        if not _ps_bool(raw_mixed) or i >= len(comps_arr):
+            continue
+        try:
+            comps = [int(x) for x in str(comps_arr[i] or "").split(",") if x.strip()]
+        except ValueError:
+            continue
+        if len(comps) < 2 or len(comps) > 3:
+            continue
+        colors: list[str] = []
+        for c in comps:
+            try:
+                colors.append(str(colours[c - 1]))
+            except (IndexError, TypeError):
+                colors.append("#808080")
+        gradient = i < len(grad_arr) and _ps_bool(grad_arr[i])
+        if gradient and len(comps) != 2:
+            continue
+        ratios: list[float] = []
+        try:
+            if i < len(ratios_arr):
+                ratios = [float(x) for x in str(ratios_arr[i] or "").split(",") if x.strip()]
+        except ValueError:
+            ratios = []
+        if gradient:
+            ratios = [0.5, 0.5]
+        if len(ratios) != len(comps):
+            ratios = [1.0 / len(comps)] * len(comps)
+        total = sum(max(0.0, x) for x in ratios)
+        if total <= 0:
+            ratios = [1.0 / len(comps)] * len(comps)
+        else:
+            ratios = [max(0.0, x) / total for x in ratios]
+        gs, ge = 0.1, 0.9
+        try:
+            if i < len(range_arr):
+                parts = [float(x) for x in str(range_arr[i] or "").split(",") if x.strip()]
+                if len(parts) >= 2:
+                    gs, ge = parts[0], parts[1]
+        except ValueError:
+            pass
+        return {
+            "mode": "gradient" if gradient else "mix",
+            "tools": [c - 1 for c in comps],
+            "colors": colors,
+            "ratios": ratios,
+            "gradient_start": gs,
+            "gradient_end": ge,
+        }
+    return None
 
 
 def _preview_index(job_id: str) -> dict[str, Any]:

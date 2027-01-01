@@ -26,12 +26,18 @@ class SliceError(Exception):
 def build_argv(settings: Settings, model: Path, outdir: Path,
                machine_json: Path, process_json: Path,
                filament_json: Path | list[Path] | None,
-               logfile: Path) -> list[str]:
+               logfile: Path, slice_plate: int = 0,
+               allow_newer: bool = False, allow_mix_temp: bool = False,
+               arrange: str | None = None) -> list[str]:
     argv = [
         settings.orca_bin,
         str(model),
-        "--slice", "0",
+        "--slice", str(int(slice_plate or 0)),
     ]
+    if allow_newer:
+        argv += ["--allow-newer-file"]
+    if allow_mix_temp:
+        argv += ["--allow-mix-temp"]
     # 关掉自动排版：我们的 3MF 里三角形已经是最终坐标（摆盘的摆放结果），
     # 默认 auto 会让 Orca 重新居中/排布，摆盘位置全部失效。
     #
@@ -41,8 +47,9 @@ def build_argv(settings: Settings, model: Path, outdir: Path,
     #   换官方未展平 profile 则是 rc=-17，同样切不出来）
     # 所以默认不传该参数（SLICER_ARRANGE=""），让 Orca 自己摆 —— 单文件 STL
     # 居中摆放正是期望行为。只有提交已烧好坐标的 3MF 时才设 SLICER_ARRANGE=0。
-    if settings.arrange != "":
-        argv += ["--arrange", settings.arrange]
+    arrange_value = settings.arrange if arrange is None else str(arrange)
+    if arrange_value != "":
+        argv += ["--arrange", arrange_value]
     argv += ["--load-settings", "%s;%s" % (process_json, machine_json)]
     if filament_json:
         # 多耗材/多工具头：--load-filaments 收分号分隔的列表，顺序 = 槽位号
@@ -50,6 +57,14 @@ def build_argv(settings: Settings, model: Path, outdir: Path,
             argv += ["--load-filaments", ";".join(str(p) for p in filament_json)]
         else:
             argv += ["--load-filaments", str(filament_json)]
+    # H3C：固件要求带 slice_info/热端映射的完整切片 3mf，CLI 用 --export-3mf 导出。
+    # 其它机器照旧只出 gcode（导出 3mf 会额外占时间和体积）。
+    try:
+        mtxt = Path(machine_json).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        mtxt = ""
+    if "H3C" in mtxt:
+        argv += ["--export-3mf", "plate.3mf"]
     argv += ["--outputdir", str(outdir), "--logfile", str(logfile)]
     return argv
 
@@ -133,6 +148,8 @@ def _apply_overrides(machine_doc: dict, process_doc: dict,
         return
     params = _schema_params()
     for key, value in overrides.items():
+        if str(key).startswith("__"):
+            continue  # internal job metadata (direct-project plan / plate selection)
         meta = params.get(key) or {}
         kinds = meta.get("kinds") or []
         v = _coerce(meta.get("t"), value)
@@ -155,7 +172,7 @@ def _count_layers(gcode: Path) -> int:
     n = 0
     with open(gcode, "rb") as f:
         for line in f:
-            if line.startswith(LAYER_MARKER):
+            if line.startswith((b";LAYER_CHANGE", b"; CHANGE_LAYER")):
                 n += 1
     return n
 
@@ -171,8 +188,8 @@ def _read_result(outdir: Path) -> dict[str, Any]:
         return {}
 
 
-def _summarize(outdir: Path) -> dict[str, Any]:
-    gcode = outdir / "plate_1.gcode"
+def _summarize(outdir: Path, gcode_name: str = "plate_1.gcode") -> dict[str, Any]:
+    gcode = outdir / gcode_name
     meta = _read_result(outdir)
     plates = meta.get("sliced_plates") or []
     plate = plates[0] if plates else {}
@@ -227,6 +244,10 @@ async def run_slice(settings: Settings, work_dir: Path, model: Path,
     process_doc = dict(docs["process"])
     filaments = docs.get("filaments") or ([docs["filament"]] if docs.get("filament") else [])
     filaments = [dict(fd) for fd in filaments if fd]
+    slice_plate = int(overrides.get("__slice_plate") or 0) if isinstance(overrides, dict) else 0
+    allow_newer = bool(overrides.get("__allow_newer")) if isinstance(overrides, dict) else False
+    allow_mix_temp = bool(overrides.get("__allow_mix_temp")) if isinstance(overrides, dict) else False
+    arrange = overrides.get("__arrange") if isinstance(overrides, dict) else None
     _apply_overrides(machine_doc, process_doc, filaments, overrides)
 
     machine_json.write_text(json.dumps(_flake(machine_doc), ensure_ascii=False), encoding="utf-8")
@@ -242,15 +263,21 @@ async def run_slice(settings: Settings, work_dir: Path, model: Path,
 
     logfile = work_dir / "orca.log"
     argv = build_argv(settings, model, outdir, machine_json, process_json,
-                      filament_json, logfile)
+                      filament_json, logfile, slice_plate=slice_plate,
+                      allow_newer=allow_newer, allow_mix_temp=allow_mix_temp,
+                      arrange=arrange)
 
+    # OrcaSlicer 的 AppDir 由 ORCA_BIN 推导：AppRun 在 AppDir 根目录，
+    # 旧的自编译布局则是 <AppDir>/bin/orca-slicer。
+    ob = Path(settings.orca_bin)
+    appdir = ob.parent if ob.name == "AppRun" else ob.parent.parent
     env = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "HOME": str(settings.home),
         "LC_ALL": "C",
         "LANG": "C",
-        "APPDIR": "/opt/orca",
-        "LD_LIBRARY_PATH": "/opt/orca/lib/orca-runtime:/opt/orca/bin",
+        "APPDIR": str(appdir),
+        "LD_LIBRARY_PATH": "%s/lib/orca-runtime:%s/bin" % (appdir, appdir),
         "TMPDIR": str(work_dir),
     }
 
@@ -267,11 +294,12 @@ async def run_slice(settings: Settings, work_dir: Path, model: Path,
             raise SliceError("超时（%ss）" % timeout)
 
     elapsed = round(time.time() - started, 2)
-    summary = _summarize(outdir)
+    gcode_name = "plate_%d.gcode" % (slice_plate if slice_plate and slice_plate > 0 else 1)
+    summary = _summarize(outdir, gcode_name)
     summary["wall_seconds"] = elapsed
     summary["exit_code"] = proc.returncode
 
-    gcode = outdir / "plate_1.gcode"
+    gcode = outdir / gcode_name
     ok = (proc.returncode == 0 and summary.get("return_code") == 0 and gcode.is_file())
     if not ok:
         raise SliceError(
@@ -295,16 +323,18 @@ def _tail(path: Path, n: int = 600) -> str:
 
 def orca_version(settings: Settings) -> str | None:
     """跑一次 --help，从首行抠出 'OrcaSlicer-2.4.2'。启动时同步调一次。"""
+    ob = Path(settings.orca_bin)
+    appdir = ob.parent if ob.name == "AppRun" else ob.parent.parent
     env = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "HOME": "/tmp",
         "LC_ALL": "C",
-        "APPDIR": "/opt/orca",
-        "LD_LIBRARY_PATH": "/opt/orca/lib/orca-runtime:/opt/orca/bin",
+        "APPDIR": str(appdir),
+        "LD_LIBRARY_PATH": "%s/lib/orca-runtime:%s/bin" % (appdir, appdir),
     }
     try:
         proc = subprocess.run([settings.orca_bin, "--help"], capture_output=True,
-                              timeout=60, env=env, text=True)
+                              timeout=60, env=env, text=True, cwd="/tmp")
     except (OSError, subprocess.SubprocessError):
         return None
     for line in (proc.stdout or "").splitlines():

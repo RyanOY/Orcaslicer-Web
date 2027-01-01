@@ -235,6 +235,12 @@ const CAT_COLORS = [
   [77, 128, 186], [255, 176, 56], [91, 200, 91], [220, 92, 140],
   [150, 84, 204], [72, 201, 201], [230, 222, 90], [192, 192, 192],
 ];
+function hexToRgb(s) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(s || "").trim());
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
 const RAMP_STOPS = [
   [49, 54, 149], [69, 117, 180], [116, 173, 209], [171, 217, 233],
   [224, 243, 248], [255, 255, 191], [254, 224, 144], [253, 174, 97],
@@ -247,12 +253,15 @@ function rampColor(t) {
   return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
 }
 function rgbCss(c) { return `rgb(${Math.round(c[0])},${Math.round(c[1])},${Math.round(c[2])})`; }
+function mixRgb(a, b, t) { return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]; }
 /* 全模型只有一个取值时用的中性色（别和分类色撞车，否则会被误读成某一档） */
 const FLAT_COLOR = [146, 164, 194];
 
 /* 着色依据：k = index["attrs"] 里的列号 */
 const SCHEMES = [
   { id: "type", label: "走线类型", kind: "type", note: "按 ;TYPE: 角色，点击图例可隐藏" },
+  { id: "effect", label: "颜色效果", kind: "effect", unit: "", fmt: v => "",
+    note: "按层合成混色/Z 渐变最终效果（预览）" },
   { id: "tool", label: "挤出机", k: 0, unit: "", fmt: v => "T" + v,
     note: "T0/T1 与 M104 T" },
   { id: "speed", label: "速度", k: 1, unit: "mm/s", fmt: v => v.toFixed(0),
@@ -390,6 +399,16 @@ uniform int uColorMode;     // 0 = 按类型, 1 = 属性表, 2 = 真实速度, 3
 uniform sampler2D uRowColor;
 uniform vec2 uVRange;       // 连续量（速度/加速度）的取值范围
 uniform int uRowCount;      // uRowColor 的行数（渐变表）
+uniform vec3 uEffectColors[3];  // 混色/渐变组件颜色
+uniform float uEffectRatios[3]; // 混色比例
+uniform int uEffectCount;
+uniform int uEffectGradient;
+uniform int uEffectMask;    // 属于颜色效果的 G-code 工具号位掩码
+uniform float uEffectStart;
+uniform float uEffectEnd;
+uniform float uEffectZ0;
+uniform float uEffectZ1;
+uniform vec3 uToolColors[16];   // 该任务每个物理工具号的 AMS 实际颜色
 uniform int uMode;          // 0 = 单层, 1 = 累积, 2 = 全部
 uniform float uZCur;
 uniform float uZBot;
@@ -428,17 +447,40 @@ bool type_hidden(float t) {
   return i >= 0 && i < 31 && ((uHiddenMask >> i) & 1) == 1;
 }
 
-vec3 seg_color(float t) {
+vec3 seg_color_full(float t, float attr, float vact, float aeff, float z) {
+  if (uColorMode == 4) {
+    // 段纹理里只存 attr 行号；行号 -> tool 放在颜色纹理的 alpha 通道。
+    int row = int(attr + 0.5);
+    int tool = int(texelFetch(uRowColor, ivec2(row, 0), 0).a * 255.0 + 0.5);
+    bool inEffect = tool >= 0 && tool < 31 && ((uEffectMask >> tool) & 1) != 0;
+    if (inEffect && uEffectCount > 0) {
+      if (uEffectGradient != 0) {
+        // 颜色效果按打印高度合成：底部用 gradient_start，顶部用 gradient_end。
+        float k = clamp((z - uEffectZ0) / max(uEffectZ1 - uEffectZ0, 1e-4), 0.0, 1.0);
+        float w = uEffectStart + (uEffectEnd - uEffectStart) * k;
+        return uEffectColors[0] * w + uEffectColors[1] * (1.0 - w);
+      }
+      vec3 c = vec3(0.0);
+      for (int i = 0; i < 3; i++) {
+        if (i < uEffectCount) c += uEffectColors[i] * uEffectRatios[i];
+      }
+      return c;
+    }
+    if (tool >= 0 && tool < 16) return uToolColors[tool];
+    return uColors[int(t + 0.5)];
+  }
   if (uColorMode == 2 || uColorMode == 3) {
     // 连续量：真实速度/加速度 → 渐变表的一行
-    float v = (uColorMode == 2) ? aVact * 0.01 : aAeff;
+    float v = (uColorMode == 2) ? vact * 0.01 : aeff;
     float k = (v - uVRange.x) / max(uVRange.y - uVRange.x, 1e-3);
     int row = int(clamp(k, 0.0, 1.0) * float(uRowCount - 1) + 0.5);
     return texelFetch(uRowColor, ivec2(row, 0), 0).rgb;
   }
-  if (uColorMode == 1) return texelFetch(uRowColor, ivec2(int(aAttr + 0.5), 0), 0).rgb;
+  if (uColorMode == 1) return texelFetch(uRowColor, ivec2(int(attr + 0.5), 0), 0).rgb;
   return uColors[int(t + 0.5)];
 }
+vec3 seg_color_vals(float t, float attr, float vact, float aeff) { return seg_color_full(t, attr, vact, aeff, aZ); }
+vec3 seg_color(float t) { return seg_color_full(t, aAttr, aVact, aAeff, aZ); }
 
 /* 线宽 = 截面积 / 层高（× 搭接余量）。areaq 传 0 以外的值时用邻段的截面积，
    用来在拐点上和邻段「谈妥」一个共同线宽 —— 见 main() 里的 wStart / wEnd。 */
@@ -700,7 +742,10 @@ void main() {
     return;
   }
   vFade = fade;
-  vColor = seg_color(ty);
+  // 立体盒把 attr / 实际速度 / 实际加速度放在 t2.xyz；原来这里错用了
+  // 未绑定的 aAttr/aVact/aAeff（在 attribute 默认值 0 上），导致挤出机以外的
+  // 速度/风扇等所有属性着色都取第 0 行，整模型同色。
+  vColor = seg_color_full(ty, t2.x, t2.y, t2.z, pos_a.z);
 
   int id = vid < 4 ? 0 : 1;
   vec3 endpoint = id == 0 ? pos_a : pos_b;
@@ -943,6 +988,9 @@ const UN_NAMES = ["uVP", "uViewport", "uProj", "uLayerH", "uAreaOn", "uAreaStep"
   "uWidthScale", "uMinHalfPx", "uMaxHalfPx", "uColors", "uColorMode", "uRowColor",
   "uMode", "uZCur", "uZBot", "uHiddenMask", "uBg", "uLight", "uCam", "uShade",
   "uVRange", "uRowCount",
+  "uEffectColors", "uEffectRatios", "uEffectCount", "uEffectGradient",
+  "uEffectMask", "uEffectStart", "uEffectEnd", "uEffectZ0", "uEffectZ1",
+  "uToolColors",
   "uSK", "uAO", "uSeam", "uEdge", "uJoin",
   "uGloss", "uSegTex", "uTexW", "uBoxH", "uFirstSeg",
   "uNormOrigin", "uNormSpan"];
@@ -1434,7 +1482,10 @@ function buildRowColorTex() {
       const c = (sch.kind !== "type" && sch.avail && sch.color)
         ? sch.color(tbl[i][sch.k])
         : C_MISS;
-      data[i * 4] = c[0]; data[i * 4 + 1] = c[1]; data[i * 4 + 2] = c[2]; data[i * 4 + 3] = 255;
+      data[i * 4] = c[0]; data[i * 4 + 1] = c[1]; data[i * 4 + 2] = c[2];
+      // alpha 存该 attr 行的工具号；颜色效果模式用它把 row index 还原成 T 号
+      // （多段纹理里没有单独的 tool 列，只有 attr 行号）。
+      data[i * 4 + 3] = Math.max(0, Math.min(255, Math.round(Number(tbl[i][0]) || 0)));
     }
     if (!tbl.length) data.set([255, 255, 255, 255]);
   }
@@ -1559,7 +1610,7 @@ async function loadJob(id) {
   hintEl.textContent = "载入中…";
   let idx;
   try {
-    const r = await fetch(`/jobs/${id}/preview`);
+    const r = await fetch(`/jobs/${id}/preview?ts=${Date.now()}`);
     if (!r.ok) {
       let m = "HTTP " + r.status;
       try { m = (await r.json()).detail || m; } catch (e) { }
@@ -1584,6 +1635,11 @@ async function loadJob(id) {
   scene.hasAttr = scene.stride >= 20;
   scene.hasVact = scene.stride >= 24;
   prepareSchemes();
+  // 颜色效果任务默认直接展示合成后的最终效果；仍可手动切回挤出机看物理组件。
+  if (index.effect && scheme === 0) {
+    const ei = SCHEMES.findIndex(s => s.id === "effect");
+    if (ei >= 0 && SCHEMES[ei].avail) scheme = ei;
+  }
   if (SCHEMES[scheme] && SCHEMES[scheme].kind !== "type" && !SCHEMES[scheme].avail) scheme = 0;
   buildRowColorTex();
   fillSchemeSelect();
@@ -1639,7 +1695,7 @@ async function loadBin() {
   try {
     // ?v=布局版本：v6 改成按段交错后，老浏览器缓存里的 v5 平面分组字节
     // 会被当成交错记录读，整层都成乱码。URL 带上版本号就不会命中文档缓存。
-    r = await fetch(`/jobs/${jobId}/preview/bin?v=${index.version | 0}`, { signal: ctl.signal });
+    r = await fetch(`/jobs/${jobId}/preview/bin?v=${index.version | 0}&ts=${Date.now()}`, { signal: ctl.signal });
   } catch (e) {
     if (e.name !== "AbortError") hintEl.textContent = "取预览失败：" + e.message;
     return;
@@ -1798,6 +1854,13 @@ function prepareSchemes() {
   const avail = (index && index.attr_avail) || {};
   for (const sch of SCHEMES) {
     if (sch.kind === "type") continue;
+    if (sch.kind === "effect") {
+      sch.avail = !!(index && index.effect && Array.isArray(index.effect.tools) && index.effect.tools.length);
+      sch.mode = "effect";
+      sch.levels = [];
+      sch.color = () => FLAT_COLOR;
+      continue;
+    }
     if (sch.kind === "vact" || sch.kind === "aeff") {
       // 连续量：整段数据不在 attrs 表里，范围由 index.attr_ranges 给
       const r = ((index && index.attr_ranges) || {})[sch.id] || [0, 0];
@@ -1816,6 +1879,15 @@ function prepareSchemes() {
     sch.min = vals.length ? vals[0] : 0;
     sch.max = vals.length ? vals[vals.length - 1] : 0;
     sch.avail = avail[sch.id] !== false && vals.length > 0 && tbl.length > 0;
+    // 挤出机模式：如果后端给了该任务每个工具号的实际耗材颜色（AMS 物理颜色），
+    // 用它代替内置分类色。T1/T2 的取值来自 attrs 的 tool 列，数组 0 基。
+    if (sch.id === "tool" && Array.isArray(index.tool_colors) && index.tool_colors.length) {
+      const tc = index.tool_colors;
+      sch.mode = "cat";
+      sch.color = v => hexToRgb(tc[Number(v)]) || CAT_COLORS[(Number(v) || 0) % CAT_COLORS.length];
+      sch.note = "T1/T2 使用该任务实际耗材（AMS）颜色";
+      continue;
+    }
     if (vals.length <= 1) {
       sch.mode = "flat";
       sch.color = () => FLAT_COLOR;
@@ -2422,8 +2494,38 @@ function setCommon(pr, vp, proj, h) {
   U.f1(u.uMaxHalfPx, MAX_HALF_PX * dpr);
   const schX = SCHEMES[scheme] || SCHEMES[0];
   U.i1(u.uColorMode, !scheme ? 0
-    : schX.kind === "vact" ? 2 : schX.kind === "aeff" ? 3 : 1);
+    : schX.kind === "vact" ? 2 : schX.kind === "aeff" ? 3
+    : schX.kind === "effect" ? 4 : 1);
   U.i1(u.uRowCount, scene.rowCount || 1);
+  // 颜色效果：组件工具掩码、组件色/比例、Z 渐变范围，以及非效果工具的实际 AMS 色。
+  const eff = (index && index.effect) || null;
+  let effMask = 0;
+  const effColors = new Float32Array(9), effRatios = new Float32Array(3);
+  if (eff && Array.isArray(eff.tools)) {
+    for (let i = 0; i < eff.tools.length && i < 3; i++) {
+      const tool = Number(eff.tools[i]);
+      if (Number.isInteger(tool) && tool >= 0 && tool < 31) effMask |= 1 << tool;
+      const c = hexToRgb((eff.colors || [])[i]) || [128, 128, 128];
+      effColors[i * 3] = c[0] / 255; effColors[i * 3 + 1] = c[1] / 255; effColors[i * 3 + 2] = c[2] / 255;
+      effRatios[i] = Number((eff.ratios || [])[i]) || 0;
+    }
+  }
+  U.i1(u.uEffectMask, effMask);
+  U.i1(u.uEffectCount, eff ? Math.min(3, (eff.tools || []).length) : 0);
+  U.i1(u.uEffectGradient, eff && eff.mode === "gradient" ? 1 : 0);
+  U.f1(u.uEffectStart, eff ? Number(eff.gradient_start) || 0 : 0);
+  U.f1(u.uEffectEnd, eff ? Number(eff.gradient_end) || 1 : 1);
+  const zLayers = (index && index.layers) || [];
+  U.f1(u.uEffectZ0, zLayers.length ? +zLayers[0].z : 0);
+  U.f1(u.uEffectZ1, zLayers.length ? +zLayers[zLayers.length - 1].z : 1);
+  if (u.uEffectColors) gl.uniform3fv(u.uEffectColors, effColors);
+  if (u.uEffectRatios) gl.uniform1fv(u.uEffectRatios, effRatios);
+  const toolCols = new Float32Array(48);
+  for (let i = 0; i < 16; i++) {
+    const c = hexToRgb((index && index.tool_colors || [])[i]) || [128, 128, 128];
+    toolCols[i * 3] = c[0] / 255; toolCols[i * 3 + 1] = c[1] / 255; toolCols[i * 3 + 2] = c[2] / 255;
+  }
+  if (u.uToolColors) gl.uniform3fv(u.uToolColors, toolCols);
   if (u.uVRange) gl.uniform2f(u.uVRange, schX.min || 0, schX.max || 0);
   U.i1(u.uMode, mode === "all" ? 2 : mode === "accum" ? 1 : 0);
   U.f1(u.uZCur, index.layers[cur] ? +index.layers[cur].z : 0);
@@ -2511,7 +2613,9 @@ function drawToolpaths(vp, proj, eye, h) {
     if (pr.u.uLight) gl.uniform3f(pr.u.uLight, lx / ll, ly2 / ll, lz / ll);
     if (pr.u.uCam) gl.uniform3f(pr.u.uCam, eye[0], eye[1], eye[2]);
     if (pr.u.uGloss) gl.uniform1f(pr.u.uGloss, glossOn ? 1.0 : 0.0);
-    if (pr.u.uSegTex) gl.uniform1i(pr.u.uSegTex, 0);
+    // 不能和 uRowColor 共用纹理单元：setCommon 把色表绑在 0，这里再绑
+    // segment 纹理会把色表覆盖掉，结果所有属性着色都读到段数据。
+    if (pr.u.uSegTex) gl.uniform1i(pr.u.uSegTex, 1);
     if (pr.u.uTexW) gl.uniform1i(pr.u.uTexW, segTexW);
     if (pr.u.uBoxH) gl.uniform1f(pr.u.uBoxH, h);
     if (segNorm) {
@@ -2519,7 +2623,7 @@ function drawToolpaths(vp, proj, eye, h) {
       if (pr.u.uNormSpan) gl.uniform3f(pr.u.uNormSpan, segNorm.sx, segNorm.sy, segNorm.sz);
     }
 
-    gl.activeTexture(gl.TEXTURE0);
+    gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, segTex);
     /* 24 顶点模板（官方 8 角点按索引展开），配 drawArraysInstanced */
     gl.bindBuffer(gl.ARRAY_BUFFER, boxVertExBuf);
@@ -2901,6 +3005,37 @@ function buildLegend() {
         requestDraw();
       });
     });
+    return;
+  }
+
+  if (sch.kind === "effect") {
+    const e = index.effect;
+    sum.textContent = "";
+    if (!e) { tbl.innerHTML = `<tr><td class="n">该任务没有颜色效果</td></tr>`; return; }
+    const cols = (e.colors || []).map(hexToRgb).filter(Boolean);
+    if (cols.length < 2) { tbl.innerHTML = `<tr><td class="n">颜色效果数据不完整</td></tr>`; return; }
+    const sw = c => `<span class="sw" style="background:${rgbCss(c)}"><span></span></span>`;
+    if (e.mode === "gradient") {
+      // 第一组件的权重从 gradient_start 变到 gradient_end；等价于
+      // secondColor 向 firstColor 按该权重混合。
+      const lo = mixRgb(cols[1], cols[0], Math.max(0, Math.min(1, Number(e.gradient_start) || 0)));
+      const hi = mixRgb(cols[1], cols[0], Math.max(0, Math.min(1, Number(e.gradient_end) || 1)));
+      tbl.innerHTML = `<tr><td><span class="sw" style="background:linear-gradient(to top,${rgbCss(lo)},${rgbCss(hi)});width:22px;height:38px"><span></span></span>Z 渐变</td></tr>
+        <tr><td class="n">底部 ${rgbCss(lo)}</td></tr>
+        <tr><td class="n">顶部 ${rgbCss(hi)}</td></tr>`;
+      document.getElementById("lgnote").textContent = "颜色效果：按打印高度合成最终渐变（预览）";
+    } else {
+      const rs = (e.ratios || []).map(x => Math.max(0, Number(x) || 0));
+      const total = rs.reduce((a, b) => a + b, 0) || 1;
+      const final = [0, 0, 0];
+      cols.forEach((c, i) => {
+        const w = (rs[i] || 0) / total;
+        final[0] += c[0] * w; final[1] += c[1] * w; final[2] += c[2] * w;
+      });
+      tbl.innerHTML = `<tr><td>${sw(final)}最终混色</td></tr>` +
+        cols.map((c, i) => `<tr><td>${sw(c)}组件 ${i + 1} · ${Math.round((rs[i] || 0) / total * 100)}%</td></tr>`).join("");
+      document.getElementById("lgnote").textContent = "颜色效果：按混色比例合成的最终颜色（预览）";
+    }
     return;
   }
 

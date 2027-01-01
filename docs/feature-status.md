@@ -1,4 +1,4 @@
-# 功能清单与验证记录（v0.11.6 / 2026-11-01）
+# 功能清单与验证记录（v0.12.0 / 2027-01-01）
 
 这份文档回答两个问题：**现在实现了什么**、**凭什么说它是好的**。
 每一项都尽量给出可复现的验证方式（job id、接口、实测数字），而不是只写「已完成」。
@@ -65,7 +65,7 @@ CLI 不接受任意 `--配置项=值`（报 Invalid option 后 exit 254）；
 
 | 项 | 实现 | 验证 |
 | --- | --- | --- |
-| 774 参数表单 | `app/schema/params.json` + `web/form.js`，按类型渲染 | `GET /schema` 的 `params` 数 |
+| 778 参数表单 | `app/schema/params.json` + `web/form.js`，按类型渲染 | `GET /schema` 的 `params` 数 |
 | 常用/全部/搜索 | 前端两档 + 关键字过滤 | — |
 | 三层存储 | 镜像内置 `/app/profiles` → 用户层 `/data/profiles`（优先） | `entries()` 标 `baked`/`user` |
 | 克隆 / 删除 / 恢复内置 | `POST /profiles/{kind}/{name}/clone` 等 | 删除用户层文件即回落到内置 |
@@ -87,7 +87,7 @@ CLI 不接受任意 `--配置项=值`（报 Invalid option 后 exit 254）；
 | 按需取层 | `GET /jobs/{id}/preview/{layer}?types=0,3` | 只拉外墙时全模型 8.33 MB → 0.38 MB |
 | Range 流式 + gzip | `GET /jobs/{id}/preview/bin` | 大模型边下边画 |
 | 走线类型着色 | 类型码与 Orca 的 ExtrusionRole 对齐，v5 把悬垂墙/底面/内部桥接/支撑界面/缝隙填充/裙边单列 | 图例可点隐藏 |
-| 6 种附加着色 | 挤出机/速度/风扇/温度/加速度/抖动，去重成 attrs 表（每段 1 个 Uint16 下标） | 7 万段 → 295 种组合，切依据只重建颜色表（<1 ms） |
+| 多种附加着色 | 挤出机 AMS 实际色/速度/风扇/温度/加速度/抖动/真实速度/真实加速度/颜色效果，去重成 attrs 表（每段 1 个 Uint16 下标） | 7 万段 → 295 种组合，切依据只重建颜色表（<1 ms） |
 | 真实速度/加速度着色 | Klipper lookahead 回放（前向→反向→前向梯形规划 + `square_corner_velocity` 拐角限速）算出每段实际速度与有效加速度，uint16 落盘（v7 的 20/22 列） | 指令 120 mm/s 的外墙实际 40–120 起伏；相邻段速度跳变超出加速度能力的比例 0.00%；速度不超指令值 |
 | 体积管 | 八棱柱，截面压扁成「宽=挤出线宽×1.15、高=层高」的扁丝（顶面在层顶、底面在层底），法线光照 + 层底压暗当层缝；端帽球冠、拐角圆弧；段数预算按「当前视图真正要画的层」算（细管 160 万段 / 球冠 20 万段） | 0.16 层高 50 万段的工程不再被迫退回纯线条 |
 | 明暗三档 | 顶栏滑杆 平涂/标准/强明暗，`uSK`/`uAO`/`uSeam`/`uEdge` 四个 uniform 下发，选择存 `localStorage`；默认 线条 + 强明暗 | 俯视平均亮度 96.5 / 83.1 / 60.8 |
@@ -164,7 +164,26 @@ CLI 不接受任意 `--配置项=值`（报 Invalid option 后 exit 254）；
 | 重启验证 | ✅ `docker restart` 后 health 正常、42 个历史任务仍在、UI/预览页 200 |
 | 端到端回归 | ✅ 新容器切 Dyson 双部件：205.5×210.8 与 145×145 两个不同轮廓，位置与请求 1:1（115,115 / 270,250），300 层 rc=0（验证任务已删） |
 
-## 10. 缺口（按优先级）
+## 10. H3C / Bambu、直接 3MF 与颜色效果（0.12.0）
+
+| 项 | 实现 | 验证 |
+| --- | --- | --- |
+| H3C 2.6.0-dev 切片 | `ORCA_BIN=/opt/orca-h3c/AppRun`，机器配置含 H3C 时追加 `--export-3mf plate.3mf` | 已完成切片并得到带 slice_info 的 3MF；默认 Voron 仍用 2.4.2 |
+| H3C profile | `profiles/machine/h3c-0.4.json`、`process/h3c-020-standard.json`、`filament/h3c-*` | `/profiles` 可列出；9 槽 AMS 预设齐全 |
+| H3C / Bambu 局域网协议 | `app/bambu.py`：FTPS 隐式 TLS 990 + MQTT TLS 8883；`/printer/test` 先探活 | 机内 MQTT 可读状态；仓库自动化只验证到连接/切片，没有自动开打 |
+| 访问码保护 | `GET /printer` 中 `access_code` / `api_key` 返回 `***`，写回时留空不改 | 代码路径审查 |
+| 打印保护 | H3C 任务必须配 H3C 机型 + `type=bambu`；默认只上传，`start=true` 才开打；无 AMS 映射的多色任务拒绝开始 | 错误路径返回 409 |
+| 直接 3MF 项目 | `GET /models/{name}/project`、`POST /project/slice`；保留原 3MF 几何/涂色/盘布局，只替换 project 的耗材/叠色 | H3C 2.6 切片验证；非 H3C 或非 Bambu 配置会报错 |
+| 颜色效果耗材 | 摆盘页新增 `effect:` token；2/3 个 AMS 槽位；`POST /plate/slice` 的 `effects` 进入虚拟耗材与 `filament_mixed_*` | 渐变 job `9df303df4710` 240 层；60/40 混色测试任务通过 |
+| 渐变预览 | `/jobs/{id}/preview` 返回 `tool_colors`、`effect`；viewer 10 种着色中新增“颜色效果”，按 `index.layers` 的 z 范围合成 | 2 色 `#00AE42` / `#E24585`，渐变范围 0.01~0.99；T1/T2 实际色可见 |
+| H3C 预览格式 | `app/gcode.py` v7；支持 `; CHANGE_LAYER` / `; Z_HEIGHT:` / `; FEATURE:` | job `9df303df4710` 解析正常 |
+| 大模型缓存 | 网格缓存最近 8 份，避免 86 部件 3MF 造成 OOM | 代码路径；3D 摆盘由浏览器缓存 |
+
+**限制**：H3C 颜色效果/直接项目叠色只支持 H3C + 拓竹配置；普通 H3C 多色
+（`--load-filaments` 多槽）没有 AMS 映射，暂不能开打；2.6.0-dev 二进制不随仓库分发；
+混色/渐变的实拍物理效果还没有做完整实打印验证。
+
+## 11. 缺口（按优先级）
 
 1. **摆盘状态不持久**：刷新页面丢摆放，也没法保存「一盘」以后再用。
 2. **多耗材的可视化**：对象上不显示 T0/T1，只能看侧栏文字，容易用错料。

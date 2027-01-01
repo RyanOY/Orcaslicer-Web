@@ -131,7 +131,8 @@ def _apply_shrink(tris, sx: float, sz: float):
 
 def build(settings, models, objects: list[dict], dest: Path,
           filaments: list[dict] | None = None,
-          overrides: dict | None = None) -> dict[str, Any]:
+          overrides: dict | None = None,
+          project_extra: dict | None = None) -> dict[str, Any]:
     """返回 {path, objects:[{file, extruder, w,d,h}]}。
 
     filaments 是耗材 profile 文档（顺序 = 槽位号），多耗材时写进工程 3MF，
@@ -164,7 +165,8 @@ def build(settings, models, objects: list[dict], dest: Path,
         })
         del mm
     dest.parent.mkdir(parents=True, exist_ok=True)
-    meshmod.write_3mf(dest, built, plate_name="plate_1", filament_docs=filaments)
+    meshmod.write_3mf(dest, built, plate_name="plate_1", filament_docs=filaments,
+                      project_extra=project_extra)
     return {
         "path": str(dest),
         "bytes": dest.stat().st_size,

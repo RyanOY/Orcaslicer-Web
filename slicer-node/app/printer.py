@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT = {"url": "http://192.168.71.33:7125", "api_key": "", "name": "Voron 2.4",
-           "upload_dir": "gcodes"}
+           "upload_dir": "gcodes", "type": "moonraker", "serial": "",
+           "access_code": "", "ftp_port": 990, "mqtt_port": 8883, "ams_slot": 0}
 
 
 class PrinterError(Exception):

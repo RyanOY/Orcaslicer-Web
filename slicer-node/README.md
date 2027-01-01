@@ -1,8 +1,8 @@
 # slicer-node
 
-OrcaSlicer 的 HTTP 外壳。实际做的是**切片 + 摆盘 + 预览数据 + 配置管理 + 打印转发**，并顺带把前端页面（`web/` 工作台、`viewer/` 层预览）一起发出来 —— 所以它其实是一个单体服务。
+OrcaSlicer 的 HTTP 外壳。实际做的是**切片 + 摆盘 + 预览数据 + 配置管理 + 打印转发**（支持 Moonraker 与 H3C / Bambu Lab 局域网），并顺带把前端页面（`web/` 工作台、`viewer/` 层预览）一起发出来 —— 所以它其实是一个单体服务。
 
-**版本 v0.11.6**（`GET /health` 的 `version`）。功能清单见 [`../docs/feature-status.md`](../docs/feature-status.md)，版本时间线见 [`../docs/changelog.md`](../docs/changelog.md)。
+**版本 v0.12.0**（`GET /health` 的 `version`）。功能清单见 [`../docs/feature-status.md`](../docs/feature-status.md)，版本时间线见 [`../docs/changelog.md`](../docs/changelog.md)。
 
 ## 为什么不是「AppImage 装到 NAS 上」
 
@@ -15,7 +15,7 @@ OrcaSlicer 的 HTTP 外壳。实际做的是**切片 + 摆盘 + 预览数据 + �
 ```sh
 make appimage        # 下 OrcaSlicer 2.4.2 AppImage 到 vendor/（走 ghfast 加速）
 make build           # 构建镜像（默认 BASE_IMAGE=ubuntu:24.04）
-docker compose up -d # 起服务，映射 8020
+docker compose up -d # 起服务，映射 8020（H3C 另需挂载 2.6.0-dev，见下）
 make test            # 打 /health
 sh tests/smoke.sh    # 端到端：提交 → 轮询 → 下载 gcode → 校验层数
 ```
@@ -35,6 +35,18 @@ sh tests/smoke.sh    # 端到端：提交 → 轮询 → 下载 gcode → 校验
 >
 > （`chmod` 不能放进镜像里做：本机存储驱动上会 `Operation not permitted`。）
 
+H3C 使用挂载的 OrcaSlicer 2.6.0-dev，而不是默认的 2.4.2：
+
+```yaml
+volumes:
+  - ../../orca-h3c/squashfs-root:/opt/orca-h3c:ro
+environment:
+  ORCA_BIN: "/opt/orca-h3c/AppRun"
+```
+
+H3C 机型、9 槽 AMS、H3C 上传/打印、直接 3MF 与颜色效果见
+[`../docs/h3c-bambu.md`](../docs/h3c-bambu.md)。
+
 ## HTTP 接口
 
 > **v0.8.1 起完整、准确的接口规范在 [`../docs/api-contract.md`](../docs/api-contract.md)**，
@@ -43,7 +55,7 @@ sh tests/smoke.sh    # 端到端：提交 → 轮询 → 下载 gcode → 校验
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/health` | 版本、orca 版本、可用 profile、队列状态、schema/模型数 |
-| GET | `/schema` | 774 个参数的元数据（类型/单位/单位换算/中英文说明） |
+| GET | `/schema` | 778 个参数的元数据（类型/单位/单位换算/中英文说明） |
 | GET | `/profiles` | 三个类别的 profile 名单 |
 | GET/PUT/DELETE | `/profiles/{kind}/{name}` | 读/写/删单个 profile（用户层优先） |
 | POST | `/profiles/{kind}/{name}/clone` | 另存为 |
@@ -52,23 +64,25 @@ sh tests/smoke.sh    # 端到端：提交 → 轮询 → 下载 gcode → 校验
 | GET/POST | `/models` | 模型清单 / 上传 |
 | DELETE | `/models/{name}` | 删模型 |
 | GET | `/models/{name}/info` | 尺寸、面数、凸包；3MF 附子部件列表 |
+| GET | `/models/{name}/project` | 直接项目：读原 3MF 的盘/耗材/涂色元数据 |
 | GET | `/models/{name}/mesh?part=` | 网格二进制（uint32 顶点数+面数 · float32×3 顶点 · uint32×3 面，小端；gzip） |
 | POST | `/plate/arrange` | 多对象自动摆盘（返回每对象 x/y） |
 | POST | `/plate/fit` | 求最大统一缩放让所有对象放下 |
 | POST | `/plate/check` | 摆盘检查（越界/重叠/贴边） |
-| POST | `/plate/slice` | JSON 提交整盘切片，202 + `job_id` |
+| POST | `/plate/slice` | JSON 提交整盘切片，支持 `effects` 颜色效果；202 + `job_id` |
+| POST | `/project/slice` | 直接 3MF 项目切片（H3C + Bambu，保留涂色/盘布局） |
 | GET | `/jobs` | 任务列表 + 队列统计 |
 | GET | `/jobs/{id}` | 状态 + 汇总（层数、耗时、字节数、错误） |
 | GET | `/jobs/{id}/gcode` | 下载 gcode |
-| GET | `/jobs/{id}/preview` | 层表 JSON（层高、段数、字节偏移、每层 bbox、类型桶 ranges、着色依据表） |
+| GET | `/jobs/{id}/preview` | 层表 JSON（层高、段数、字节偏移、每层 bbox、类型桶 ranges、着色依据表、`tool_colors`、`effect`） |
 | GET | `/jobs/{id}/preview/{layer}` | 单层线段二进制，头里带 `X-Segments` / `X-Z` / `X-Pos-Bytes` |
 | GET | `/jobs/{id}/preview/bin` | 全模型精简二进制（Range 请求 + gzip） |
 | POST | `/jobs/{id}/preview` | 重建预览 |
 | GET | `/jobs/{id}/log` | orca 自己的日志（排错用） |
 | DELETE | `/jobs/{id}` | 删任务目录（跑着的不许删） |
-| GET/PUT | `/printer` | Moonraker 配置（api_key 打码返回） |
-| POST | `/printer/test` | 连通性测试 |
-| POST | `/jobs/{id}/print` | 上传 gcode，`start=true` 才真的开打 |
+| GET/PUT | `/printer` | Moonraker / H3C-Bambu 配置（api_key / access_code 打码返回） |
+| POST | `/printer/test` | 连通性测试（按 type 分流） |
+| POST | `/jobs/{id}/print` | 上传（H3C 上传 3MF），`start=true` 才真的开打 |
 | GET | `/viewer/?job=<id>` | 自带的 WebGL 预览页（也可独立打开） |
 | GET | `/` | 工作台前端（五步流程，见 `web/`） |
 
@@ -323,7 +337,7 @@ python3 tests/ui_backward.py http://127.0.0.1:8020 <老任务 preview 目录>
 app/
   config.py       环境变量 → Settings
   profiles.py     读/清洗/校验/规范化 profile（用户层 /data/profiles 优先）
-  schema.py       + schema/params.json  774 个参数的元数据（类型/单位/中英说明）
+  schema.py       + schema/params.json  778 个参数的元数据（类型/单位/中英说明）
   slicer.py       拼命令（--arrange 0 / --load-settings / --load-filaments）、跑子进程、解析 result.json
   jobs.py         队列 + N worker，任务落 /data/jobs/<id>/job.json（重启可恢复）
   mesh.py         STL/OBJ/3MF 解析、按 <item> 拆子部件、凸包轮廓、网格二进制流

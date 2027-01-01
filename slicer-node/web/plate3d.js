@@ -261,7 +261,9 @@ function program(gl, vs, fs) {
 }
 
 function hexRgb(hex) {
-  const n = parseInt(hex.slice(1), 16);
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || "").trim());
+  if (!m) return [1, 1, 1];
+  const n = parseInt(m[1], 16);
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255].map(v => v / 255);
 }
 
@@ -276,9 +278,15 @@ export function createPlate3D(canvas, opts) {
     objects: [],
     sel: -1,
   };
+  // 托盘上各工具头/耗材槽的实际颜色（来自 AMS / 料盘）。为空时退回 PALETTE。
+  let filamentColors = [];
+  let colorsSig = "";
   const cam = { az: -0.85, el: 0.85, dist: 400, target: [100, 100, 0] };
   const meshCache = new Map();   // file -> { verts, idx, nv, nf, vao, vbo, ibo, bbox, mhulls }
-  const pendingMeshes = new Set();  // 正在下载的 key，避免重复请求
+  const pendingMeshes = new Set();  // 正在下载或排队的 key，避免重复请求
+  const meshQueue = [];
+  let meshActive = 0;
+  const MESH_CONCURRENCY = 4;
 
   let gl = null;
   let meshProg, flatProg;
@@ -774,7 +782,8 @@ export function createPlate3D(canvas, opts) {
       const o = state.objects[i];
       const hull = footprintWorld(o);
       if (hull.length < 3) continue;
-      const col = PALETTE[((o.extruder || 1) - 1) % PALETTE.length];
+      const ci = Math.max(0, (o.extruder || 1) - 1);
+      const col = filamentColors[ci] || PALETTE[ci % PALETTE.length];
       const rgb = hexRgb(col);
       const pts = [];
       for (let k = 1; k < hull.length - 1; k++) {
@@ -810,7 +819,8 @@ export function createPlate3D(canvas, opts) {
       ensureUpload(mesh);
       if (!mesh.vao) continue;    // 上下文还没就绪，下一帧补
       const T = objectModel(o);
-      const col = PALETTE[((o.extruder || 1) - 1) % PALETTE.length];
+      const ci = Math.max(0, (o.extruder || 1) - 1);
+      const col = filamentColors[ci] || PALETTE[ci % PALETTE.length];
       const rgb = hexRgb(col);
       gl.bindVertexArray(mesh.vao);
       gl.uniformMatrix4fv(mu.model, false, T.mat);
@@ -1100,6 +1110,24 @@ export function createPlate3D(canvas, opts) {
 
   let retryTimer = 0, meshRetries = 0;
 
+  function pumpMeshQueue() {
+    while (meshActive < MESH_CONCURRENCY && meshQueue.length) {
+      const o = meshQueue.shift();
+      const key = meshKey(o);
+      if (meshCache.has(key)) { pendingMeshes.delete(key); continue; }
+      meshActive++;
+      loadMesh(o)
+        .then(() => { meshRetries = 0; draw(); })
+        .catch((e) => { console.warn("[plate3d] 网格加载失败", key, e && e.message); })
+        .finally(() => {
+          pendingMeshes.delete(key);
+          meshActive--;
+          pumpMeshQueue();
+          draw();
+        });
+    }
+  }
+
   function refreshMeshes() {
     const seen = new Set();
     state.objects.forEach(o => {
@@ -1109,11 +1137,11 @@ export function createPlate3D(canvas, opts) {
       seen.add(key);
       if (meshCache.has(key) || pendingMeshes.has(key)) return;
       pendingMeshes.add(key);
-      loadMesh(o)
-        .then(() => { meshRetries = 0; draw(); })
-        .catch((e) => { console.warn("[plate3d] 网格加载失败", key, e && e.message); })
-        .finally(() => pendingMeshes.delete(key));
+      meshQueue.push(o);
     });
+    // 86 个部件的 3MF 如果同时发请求，后端会同时解析 86 次同一份 3MF，
+    // 内存/CPU 会瞬间飙升；限制为 4 个并发。
+    pumpMeshQueue();
     draw();
     // 全都失败时不要让摆盘一直空着：隔 1.5s 自己再试，最多 3 次
     clearTimeout(retryTimer);
@@ -1141,6 +1169,14 @@ export function createPlate3D(canvas, opts) {
       state.objects = list || [];
       state.sel = sel != null ? sel : -1;
       refreshMeshes();
+    },
+    setColors(list) {
+      const next = Array.isArray(list) ? list.map(v => v || "") : [];
+      const sig = next.join(",");
+      if (sig === colorsSig) return;
+      colorsSig = sig;
+      filamentColors = next;
+      draw();
     },
     select(i) { state.sel = i; draw(); },
     redraw: draw,

@@ -3,7 +3,7 @@
 > 在飞牛 NAS 上跑 OrcaSlicer CLI 做切片，整个 Cura/Orca 式的「选模型 → 摆盘 → 切片 → 层预览 → 发打印」
 > 工作流放在手机浏览器里。
 
-**当前版本：`slicer-node` v0.11.6**（`GET /health` 的 `version` 字段） · 最后更新 2026-11-01
+**当前版本：`slicer-node` v0.12.0**（`GET /health` 的 `version` 字段） · 最后更新 2027-01-01
 
 ---
 
@@ -14,6 +14,7 @@ orca-web-slicer/
 ├── README.md                  ← 你正在看的这份（总览）
 ├── docs/
 │   ├── api-contract.md        HTTP 接口规范（as-built，逐条对照实现写）
+│   ├── h3c-bambu.md            H3C / Bambu Lab、直接 3MF、颜色效果支持说明
 │   ├── feature-status.md      功能清单 + 每项怎么验证的
 │   ├── changelog.md           版本时间线与每一版踩的坑
 │   ├── design-notes.md        设计决策记录（含否决的方案）
@@ -36,7 +37,7 @@ orca-web-slicer/
 
 | 路径 | 为什么不入库 | 怎么来 |
 | --- | --- | --- |
-| `slicer-node/vendor/OrcaSlicer.AppImage` | 130 MB 上游二进制 | `cd slicer-node && make appimage`（自动下载 2.4.2 aarch64） |
+| `slicer-node/vendor/OrcaSlicer.AppImage` | 130 MB 上游二进制 | `cd slicer-node && make appimage`（默认下载 2.4.2 aarch64，H3C 使用挂载的 2.6.0-dev） |
 | `slicer-node/data06/` | 运行时数据（任务/gcode/模型/profile，2 GB 级） | 首次启动自动创建 |
 | `slicer-node/tmp/` | 调试产物 | — |
 | `tests/fixtures/vase-120k.stl` | 5.8 MB 大模型，只给性能测试用 | 用任意 10 万面级 STL 替代即可 |
@@ -48,8 +49,8 @@ orca-web-slicer/
 
 ## 1. 这个项目要解决什么
 
-用户没有电脑，只有 Android 手机；打印机是 Voron 2.4（Klipper + Moonraker）；NAS 是飞牛 fnOS
-（`FN EVO4-R`，ARM64 A55×8，7.7 GB）。
+用户没有电脑，只有 Android 手机；打印机最早是 Voron 2.4（Klipper + Moonraker），
+现在也支持 H3C / Bambu Lab 局域网打印；NAS 是飞牛 fnOS（ARM64，7.7 GB）。
 
 缺的那一环是**切片**：OrcaSlicer 没有安卓版，飞牛上也装不了图形版。于是模型能下载、能打印，
 但没法切片。OrcaWeb 补的就是这一环，并且把 Orca 里最常用的那几个操作（摆盘、参数覆盖、层预览）
@@ -59,7 +60,7 @@ orca-web-slicer/
 
 手机浏览器打开 `http://<NAS>:8039/` → 选模型（STL/3MF/OBJ，3MF 按子部件拆开）→ 3D 摆盘
 （拖动/旋转/缩放/选底面贴床/自动摆盘/一键缩放放下/撤销重做）→ 选机器+工艺+多耗材并给每个对象指定
-挤出机 → 切片（可临时覆盖 774 个参数里的任意一个）→ 逐层预览（9 种着色依据、体积管、播放）
+挤出机 → 切片（可临时覆盖 778 个参数里的任意一个）→ 逐层预览（10 种着色依据、体积管、播放）
 → 上传到 Moonraker 并启动打印 → 在同一个页面看温度/进度、点动、发 gcode；打印完料盘自动扣重。
 
 ## 3. 架构（和最初设想的差别）
@@ -84,22 +85,22 @@ orca-web-slicer/
    模型库          任务/gcode/预览产物
                      │
                      ▼
-              OrcaSlicer 2.4.2 (aarch64 AppImage, 容器内)
+              OrcaSlicer 2.4.2 / H3C 2.6.0-dev (aarch64, 容器内 / 挂载)
 ```
 
 - **切片服务无状态**：字节进（3MF + profile JSON），产物出（gcode + 预览二进制）。任务记录落 `/data/jobs/<id>/`。
 - **不需要 X / Xvfb**：Orca AppImage 的 CLI 在 headless 下原生可跑（实测，见 `docs/spike-results.md`）。
 - 以后想把切片挪到一台 x86 PC，只需把镜像按 amd64 重建，前端配置里换个地址。
 
-## 4. 功能清单（截至 0.9.0）
+## 4. 功能清单（截至 0.12.0）
 
 ### 4.1 切片内核
 | 能力 | 状态 | 说明 |
 | --- | --- | --- |
-| OrcaSlicer 2.4.2 CLI，aarch64，headless | ✅ | 容器化（飞牛 glibc 2.36 < 官方要求 2.38） |
+| OrcaSlicer / H3C 2.6.0-dev CLI，aarch64，headless | ✅ | 容器化；H3C 通过挂载 `/opt/orca-h3c` 使用 |
 | 单文件切片 `/slice` | ✅ | STL/OBJ/3MF，兼容最早接口 |
 | 摆盘切片 `/plate/slice` | ✅ | 多对象 + 每对象独立挤出机 + 多耗材 |
-| 参数覆盖（任意 774 项） | ✅ | 合并进 `--load-settings` 的 JSON（不能拼 CLI 参数） |
+| 参数覆盖（任意 778 项） | ✅ | 合并进 `--load-settings` 的 JSON（不能拼 CLI 参数） |
 | 任务队列 / 超时 / 重启恢复 | ✅ | `SLICER_MAX_CONCURRENCY=1`，单任务峰值 ~1.5 G |
 | 日志与错误回传 | ✅ | `/jobs/{id}/log`，失败带 `error_string` |
 
@@ -125,7 +126,7 @@ orca-web-slicer/
 ### 4.4 配置（机器 / 工艺 / 耗材）
 | 能力 | 状态 | 说明 |
 | --- | --- | --- |
-| 774 个参数的逐项表单 | ✅ | schema 驱动，常用/全部两档，支持搜索 |
+| 778 个参数的逐项表单 | ✅ | schema 驱动，常用/全部两档，支持搜索 |
 | 新建 / 克隆 / 删除 / 恢复内置 | ✅ | 用户层写 `/data/profiles/`，优先于镜像内置 |
 | 导入 / 导出 JSON | ✅ | 吃 SimplyPrint 的 `export-full` 两层壳，自动展平 |
 | 类型规范化 | ✅ | 0.8.1 起保存即转成 Orca 认的字符串形态 |
@@ -136,15 +137,18 @@ orca-web-slicer/
 | gcode → 逐层线段二进制 | ✅ | 格式 v5，每段 20 B（位置16 + 类型1 + 截面1 + 属性下标2） |
 | 逐层按需加载 / Range / gzip / 抽层概览 | ✅ | 全模型概览 8.33 MB → 0.38 MB |
 | 走线类型着色 + 图例过滤 | ✅ | 与 Orca 的 ExtrusionRole 对齐，含悬垂墙/底面/内部桥接/支撑界面/缝隙填充等 |
-| 6 种附加着色依据 | ✅ | 挤出机 / 速度 / 风扇 / 喷嘴温度 / 加速度 / 抖动（属性去重表，切依据 <1 ms） |
+| 多种附加着色依据 | ✅ | 挤出机 AMS 实际色 / 速度 / 风扇 / 喷嘴温度 / 加速度 / 抖动 / 真实速度 / 真实加速度 / 颜色效果合成（属性去重表，切依据 <1 ms） |
 | 真实速度/加速度 | ✅ | Klipper lookahead 回放（拐角掉速、长直段冲满），逐段 uint16（v7） |
 | 体积管渲染 | ✅ | 八棱柱压扁成「宽=挤出线宽、高=层高」的扁丝 + 法线光照 + 层缝压暗，真实挤出宽度（墙体搭接） |
 | 层滑动、播放、跳层缓冲 | ✅ | 手机端 500 层秒开 |
+| AMS 实际耗材颜色 | ✅ | `/jobs/{id}/preview` 返回 `tool_colors`；“挤出机”着色显示实际槽位色 |
+| 混色 / 渐变效果 | ✅ | `/jobs/{id}/preview` 返回 `effect`；viewer 新增“颜色效果”着色并按 Z 高度合成渐变 |
 
 ### 4.6 打印
 | 能力 | 状态 | 说明 |
 | --- | --- | --- |
 | Moonraker 配置 + 连通性测试 | ✅ | `/printer`、`/printer/test` |
+| H3C / Bambu Lab 局域网打印 | ✅ | FTPS 990 + MQTT 8883，需 LAN Only + Developer Mode；`start=true` 二次确认；见 [docs/h3c-bambu.md](docs/h3c-bambu.md) |
 | 上传 gcode / 上传并开始 | ✅ | `/jobs/{id}/print`，`start=true` 需二次确认 |
 | 实时状态 | ✅ | 2 s 轮询 `/printer/live`：进度条、层数、已用耗材、温度、位置、倍率、ACE 槽位/烘干 |
 | 温度控制 | ✅ | 喷嘴（多挤出机）/热床/腔体，设定或关闭 |
@@ -163,14 +167,36 @@ orca-web-slicer/
 | 自动对账 | ✅ | 打印结束（printing/paused → 结束态）时前端自动同步一次 |
 | 手工校正 | ✅ | 给「剩余/已用/增减」三种口径 |
 
+### 4.8 H3C / Bambu Lab（0.12.0）
+| 能力 | 状态 | 说明 |
+| --- | --- | --- |
+| H3C 机型 / 工艺 / 耗材 profile | ✅ | `profiles/machine/h3c-0.4.json`、`process/h3c-020-standard.json`、`filament/h3c-*` |
+| 9 槽 AMS | ✅ | H3C AMS 3H 的 9 个槽位；槽位耗材颜色/类型/状态实时读取 |
+| 拓竹局域网协议 | ✅ | `app/bambu.py`：隐式 FTPS 上传 3MF + MQTT 开始打印/状态；`printer.type` 支持 `moonraker` 或 `bambu` |
+| H3C 切片 3MF | ✅ | `--export-3mf plate.3mf`，保留 slice_info/热端映射，供 H3C 固件使用 |
+| 上传 / 开始打印 | ✅ | `/jobs/{id}/print`；`start=true` 才会真正下发，默认仅上传 |
+| 安全要求 | — | 打印机需开 LAN Only + Developer Mode；访问码只在配置里保存，接口返回时打码 |
+
+用法、配置文件字段和局域网限制见 [docs/h3c-bambu.md](docs/h3c-bambu.md)。
+
+### 4.9 直接 3MF 项目 / 颜色效果（0.12.0）
+| 能力 | 状态 | 说明 |
+| --- | --- | --- |
+| 直接 3MF 项目 | ✅ | `/models/{name}/project` 读取项目级颜色；`/project/slice` 保留几何、涂色、盘布局，只替换耗材与叠色设置 |
+| 混色 / 渐变耗材 | ✅ | 摆盘页新增“混色/渐变色”耗材，从已有 AMS 槽位中选 2 或 3 个组成虚拟耗材 |
+| 渐变预览 | ✅ | `/jobs/{id}/preview` 的真实层高区间 → 组件权重 → 颜色；viewer 按 Z 高度合成，而非硬分割 |
+| 单色项目叠色 | ✅ | 直接项目支持把一个基础色拆成 2 色效果（`effect` 计划） |
+| 限制 | — | 颜色效果 / 叠色目前只支持 H3C 机型 + 拓竹打印机配置；预览是合成色，不等于固件实际混色 |
+
 ## 5. 部署与运维
 
 ```bash
 # 生产实例
-容器   orcaweb3d    镜像 orca-slicer-node:0.11.6  端口 8039→8000
+容器   orcaweb3d    镜像 orca-slicer-node:0.12.0  端口 8039→8000
        restart: unless-stopped，NAS 重启会自动拉起
 数据   ./slicer-node/data06 → /data（任务/gcode/用户 profile）
 模型   /models 可选：把本机模型库只读挂进来（compose 里已写死一个示例路径，按需改）
+H3C   ../../orca-h3c/squashfs-root → /opt/orca-h3c（2.6.0-dev；没有它只能用默认 2.4.2 的 Voron 流程）
 管理   cd slicer-node && docker compose ps | logs -f | restart
 ```
 
@@ -179,7 +205,7 @@ orca-web-slicer/
 ```bash
 cd slicer-node
 make appimage            # 下 OrcaSlicer 2.4.2 AppImage 到 vendor/
-make build               # docker build → orca-slicer-node:0.11.6
+make build               # docker build → orca-slicer-node:0.12.0
 docker compose up -d     # http://<host>:8039/
 ```
 

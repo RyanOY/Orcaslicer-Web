@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>Orca Web — 切片工作台</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230f6e4f'/%3E%3Cpath d='M6 22 L16 8 L26 22 Z' fill='none' stroke='%23fff' stroke-width='2.6' stroke-linejoin='round'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="style.css">
-<link rel="stylesheet" href="print.css">
+<link rel="stylesheet" href="style.css?v=20261227p">
+<link rel="stylesheet" href="print.css?v=20261227p">
 </head>
 <body>
 <header>
@@ -37,10 +37,36 @@
         <button id="btn-upload">上传模型</button>
         <button class="ghost" id="btn-refresh-models">刷新</button>
       </div>
+      <div class="hint" style="margin:0 0 10px">
+        带涂色/混合色的 3MF：点卡片上的 <b>「叠色」</b> 进入编辑器；点卡片本身会直接摆盘。
+      </div>
       <div class="grid-models" id="models"></div>
       <div class="hint" id="models-empty" style="display:none">
         模型目录是空的。上传 STL/3MF/OBJ，或者把文件放进 <code id="models-path"></code>。
       </div>
+
+      <section class="project-panel" id="project-panel" hidden>
+        <div class="row proj-head">
+          <b id="project-title">叠色匹配</b>
+          <span class="hint" id="project-sub"></span>
+          <div class="spacer"></div>
+          <button class="ghost" id="project-close">关闭</button>
+        </div>
+        <div class="hint" id="project-warn"></div>
+        <div class="proj-legend" id="project-legend"></div>
+        <div class="hint">直接模式保留原 3MF 的几何、盘布局和涂色；基础色映射到 AMS 槽，叠色槽可编辑 2/3 组件、比例和 Z 渐变。不会重写涂色。</div>
+        <div id="project-body" style="margin-top:8px"></div>
+        <div class="row proj-foot">
+          <label>盘</label>
+          <select id="project-plate"></select>
+          <span class="hint" id="project-plate-hint"></span>
+          <div class="spacer"></div>
+          <button class="ghost" id="project-automap">重新自动匹配基础色</button>
+          <button class="ghost" id="project-reset">恢复原叠色配方</button>
+          <button class="primary" id="project-slice">切片项目</button>
+        </div>
+        <div class="hint" id="project-msg"></div>
+      </section>
     </div>
   </section>
 
@@ -161,6 +187,7 @@
       <span class="hint" id="pv-sum"></span>
       <div class="spacer"></div>
       <a id="pv-gcode" class="hint" href="#" style="display:none">下载 gcode</a>
+      <button class="ghost" id="btn-pv-build" style="display:none">生成预览</button>
       <button class="ghost" id="btn-pv-reload">重新加载</button>
       <button class="ghost" id="btn-pv-open" title="在新窗口打开预览（iframe 内显示异常时用）">独立打开</button>
       <button class="primary" id="btn-topprint">下一步：发送打印</button>
@@ -204,8 +231,8 @@
       <div class="tempcards" id="pl-temps"></div>
 
       <!-- 手动移动 -->
-      <h4 class="sec">手动移动</h4>
-      <div class="card pad jogwrap">
+      <h4 class="sec" id="sec-jog">手动移动</h4>
+      <div class="card pad jogwrap" id="card-jog">
         <div class="jogpad">
           <button data-jog="Y,+" title="Y+">Y+</button>
           <button data-jog="X,-" title="X-">X−</button>
@@ -246,8 +273,8 @@
       </div>
 
       <!-- 控制台 -->
-      <h4 class="sec">G-code 控制台</h4>
-      <div class="card pad" style="display:flex;flex-direction:column;gap:6px">
+      <h4 class="sec" id="sec-gcode">G-code 控制台</h4>
+      <div class="card pad" id="card-gcode" style="display:flex;flex-direction:column;gap:6px">
         <textarea id="gcode-in" rows="3" placeholder="G28 / M104 S200 / SET_PRESSURE_ADVANCE ADVANCE=0.04（多行也行）"></textarea>
         <div class="row">
           <button class="primary" id="btn-gcode-send">发送</button>
@@ -258,12 +285,21 @@
         <pre class="log" id="gcode-log" style="max-height:180px"></pre>
       </div>
 
-      <h4 class="sec">Moonraker 连接</h4>
+      <h4 class="sec">打印机连接</h4>
       <div class="card pad" style="display:flex;flex-direction:column;gap:8px">
+        <div class="row"><label style="width:76px">类型</label>
+          <select id="pr-type">
+            <option value="moonraker">Moonraker / Klipper</option>
+            <option value="bambu">Bambu Lab（拓竹）</option>
+          </select></div>
         <div class="row"><label style="width:76px">地址</label>
-          <input id="pr-url" placeholder="http://192.168.71.33:7125"></div>
-        <div class="row"><label style="width:76px">API Key</label>
+          <input id="pr-url" placeholder="http://192.168.71.33:7125 或 192.168.71.63"></div>
+        <div class="row" id="pr-row-key"><label style="width:76px">API Key</label>
           <input id="pr-key" placeholder="没设就留空"></div>
+        <div class="row" id="pr-row-serial"><label style="width:76px">序列号</label>
+          <input id="pr-serial" placeholder="拓竹序列号（仅 Bambu 用）"></div>
+        <div class="row" id="pr-row-code"><label style="width:76px">访问码</label>
+          <input id="pr-code" placeholder="拓竹 LAN Access Code（仅 Bambu 用）"></div>
         <div class="row"><label style="width:76px">名字</label>
           <input id="pr-name" placeholder="Voron 2.4"></div>
         <div class="row">
@@ -273,10 +309,18 @@
         </div>
       </div>
 
+      <h4 class="sec" id="sec-ams">AMS 3H 耗材 <span class="hint" id="ams-live"></span></h4>
+      <div class="slotgrid" id="ams-slots"></div>
+
       <h4 class="sec">发送任务</h4>
       <div class="card pad" style="display:flex;flex-direction:column;gap:8px">
         <div class="kv" id="print-summary"></div>
         <div class="hint" id="print-none">还没有切好的任务，先完成切片。</div>
+        <div class="row" id="print-ams-row" style="display:none">
+          <span class="k">本次用</span>
+          <select id="print-ams-slot" style="max-width:420px"></select>
+          <span class="hint">H3C：切片耗材映射到所选热端</span>
+        </div>
         <div class="row" style="margin-top:4px">
           <button id="btn-upload-print" disabled>上传到打印机</button>
           <button class="primary" id="btn-upload-start" disabled>上传并开始打印</button>
@@ -312,6 +356,11 @@
   </section>
 
   <!-- 新建/编辑料盘（弹层） -->
+  <!-- 摆盘：新增/编辑颜色效果耗材 -->
+  <div class="modal" id="effect-modal">
+    <div class="modal-box eff-modal-box" id="effect-modal-content"></div>
+  </div>
+
   <div class="modal" id="spool-modal">
     <div class="modal-box">
       <div class="row" style="margin-bottom:10px"><b id="spool-modal-title">新建料盘</b>
@@ -375,6 +424,6 @@
 </main>
 
 <div class="toast" id="toast"></div>
-<script type="module" src="app.js"></script>
+<script type="module" src="app.js?v=20261227p"></script>
 </body>
 </html>

@@ -87,6 +87,7 @@ _TYPE_MAP = {
     "support material": TYPE_SUPPORT,
     "support interface": TYPE_SUPPORT_IFACE,
     "gap fill": TYPE_GAP_FILL,
+    "gap infill": TYPE_GAP_FILL,
     "thin wall": TYPE_GAP_FILL,
     "brim": TYPE_BRIM,
     "skirt": TYPE_BRIM,
@@ -96,9 +97,11 @@ _TYPE_MAP = {
 }
 
 _FLOAT = r"(-?\d+(?:\.\d+)?)"
-_LAYER_LINE = re.compile(r"^;LAYER_CHANGE")
-_Z_COMMENT = re.compile(r"^;Z:" + _FLOAT)
-_TYPE_LINE = re.compile(r"^;TYPE:\s*(.+)$")
+# Orca: ;LAYER_CHANGE / ;Z: / ;TYPE:
+# H3C fork: ; CHANGE_LAYER / ; Z_HEIGHT: / ; FEATURE:
+_LAYER_LINE = re.compile(r"^;\s*(?:LAYER_CHANGE|CHANGE_LAYER)")
+_Z_COMMENT = re.compile(r"^(?:;Z:|;\s*Z_HEIGHT:)\s*" + _FLOAT)
+_TYPE_LINE = re.compile(r"^;\s*(?:TYPE|FEATURE):\s*(.+)$")
 _MIN_SEG_SQ = 1e-6
 
 # 挤出截面积量化步长（mm²）：0.002 对应 0.2 层高下 0.01 mm 的线宽精度。
