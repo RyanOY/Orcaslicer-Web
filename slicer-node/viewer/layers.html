@@ -26,30 +26,45 @@ async function load(layer) {
   const control = pending = new AbortController();
   const meta = index.layers[layer];
   try {
-    const res = await fetch(url + "/" + layer + "?v=" + index.version, {signal:control.signal});
-    if (!res.ok) throw Error("无法读取层数据");
-    const data = new DataView(await res.arrayBuffer());
-    if (control.signal.aborted) return;
     const stride = index.version >= 7 ? 24 : 20;
-    if (data.byteLength !== meta.count * stride) throw Error("预览数据不完整");
+    const pages = index.paging;
+    const paged = pages && meta.count > pages.size;
+    const first = paged ? index.layers.slice(0,layer).reduce((n,l)=>n+l.count,0) : 0;
     const [x,y,,X,Y] = index.bbox;
     const scale = 910 / Math.max(X-x,Y-y,1);
     ctx.setTransform(scale,0,0,-scale,480-(x+X)*scale/2,480+(y+Y)*scale/2);
     ctx.lineWidth = Math.max(.4,1.6/scale);
     ctx.lineCap = "round";
-    let color;
-    for (let i=0; i<data.byteLength; i+=stride) {
-      const attr = index.attrs?.[data.getUint16(i+18,true)];
-      const next = index.tool_colors?.[attr?.[0]] || "#ff9f68";
-      if (color !== next || i % (stride*2048) === 0) {
-        if (color) ctx.stroke();
-        ctx.beginPath();
-        ctx.strokeStyle = color = next;
+    for (let drawn = 0; drawn < meta.count;) {
+      const number = paged ? Math.floor((first+drawn)/pages.size) : 0;
+      const path = paged ? "/page?number="+number+"&revision="+pages.revision
+                         : "/"+layer+"?v="+(pages?.revision || index.version);
+      const res = await fetch(url+path, {signal:control.signal});
+      if (!res.ok) throw Error("无法读取层数据");
+      const data = new DataView(await res.arrayBuffer());
+      if (control.signal.aborted) return;
+      const offset = paged ? (first+drawn-number*pages.size)*stride : 0;
+      const count = paged ? Math.min(meta.count-drawn,pages.size-offset/stride) : meta.count;
+      if (data.byteLength < offset+count*stride) throw Error("预览数据不完整");
+      let color;
+      for (let i=offset; i<offset+count*stride; i+=stride) {
+        const attr = index.attrs?.[data.getUint16(i+18,true)];
+        const next = index.tool_colors?.[attr?.[0]] || "#ff9f68";
+        if (color !== next || i % (stride*2048) === 0) {
+          if (color) ctx.stroke();
+          ctx.beginPath();
+          ctx.strokeStyle = color = next;
+        }
+        ctx.moveTo(data.getFloat32(i,true),data.getFloat32(i+4,true));
+        ctx.lineTo(data.getFloat32(i+8,true),data.getFloat32(i+12,true));
       }
-      ctx.moveTo(data.getFloat32(i,true),data.getFloat32(i+4,true));
-      ctx.lineTo(data.getFloat32(i+8,true),data.getFloat32(i+12,true));
+      if (color) ctx.stroke();
+      drawn += count;
+      if (drawn < meta.count) {
+        await new Promise(requestAnimationFrame);
+        if (control.signal.aborted) return;
+      }
     }
-    if (color) ctx.stroke();
     label.textContent = `第 ${layer+1} / ${index.layers.length} 层 · Z ${meta.z} mm · ${meta.count ? "实际走线" : "无挤出"}`;
   } catch(e) { if (!control.signal.aborted) label.textContent = e.message; }
 }
@@ -59,6 +74,7 @@ function choose() {
   ctx.resetTransform();
   ctx.clearRect(0,0,960,960);
   const layer = Number(range.value);
+  document.documentElement.dataset.layer = layer;
   label.textContent = "读取第 " + (layer+1) + " 层…";
   timer = setTimeout(() => load(layer),75);
 }
@@ -67,7 +83,8 @@ try {
   index = await res.json();
   if (!index.bbox || !index.layers?.length) throw Error("没有可显示的挤出路径");
   range.max = index.layers.length-1;
-  range.value = Math.max(0,index.layers.findIndex(l=>l.count));
+  const start = parseInt(new URLSearchParams(location.search).get("layer"),10);
+  range.value = start >= 0 && start <= +range.max ? start : Math.max(0,index.layers.findIndex(l=>l.count));
   range.disabled = false;
   range.oninput = choose;
   document.querySelectorAll("button").forEach((b,i)=>b.onclick=()=>{

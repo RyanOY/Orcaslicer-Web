@@ -29,6 +29,10 @@ button {
 button:hover { border-color: #4a5460; }
 button.primary { background: var(--acc); border-color: var(--acc); color: #1a1207; font-weight: 600; }
 button.primary:disabled { opacity: .45; cursor: default; }
+#pr-state:empty { display: none; }
+#pr-state { overflow-wrap: anywhere; }
+#pr-state .connected { color: var(--ok); display: block; }
+#pr-state .offline { color: var(--err); }
 button.ghost { background: transparent; }
 button.danger { color: var(--err); border-color: #5a2a28; }
 input, select, textarea {
@@ -248,7 +252,6 @@ section.grp.open > .body { display: block; }
 }
 
 .mcard .acts { flex-wrap: wrap; }
-.mcard .acts button.proj-btn { color: var(--acc); border-color: #5a3a24; }
 
 /* ---------- 参数表单：Bambu Studio 式顶部标签页 ---------- */
 .form-tabs { display: flex; gap: 4px; overflow-x: auto; margin: 0 0 10px;

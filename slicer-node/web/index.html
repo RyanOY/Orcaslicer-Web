@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Orca Web — 切片工作台</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230f6e4f'/%3E%3Cpath d='M6 22 L16 8 L26 22 Z' fill='none' stroke='%23fff' stroke-width='2.6' stroke-linejoin='round'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="style.css?v=0130">
+<link rel="stylesheet" href="style.css?v=0132">
 <link rel="stylesheet" href="print.css?v=0130">
 </head>
 <body>
@@ -208,7 +208,7 @@
       <button class="ghost" id="btn-pv-reload">重新加载</button>
       <button id="pv-mode">逐层模式</button>
       <button class="ghost" id="btn-pv-open" title="在新窗口打开预览（iframe 内显示异常时用）">独立打开</button>
-      <button class="primary" id="btn-topprint">下一步：发送打印</button>
+      <button class="primary" id="btn-topprint" disabled>下一步：发送打印</button>
     </div>
     <div class="pv-body"><iframe id="pvframe" title="切片预览"></iframe></div>
   </section>
@@ -323,8 +323,8 @@
         <div class="row">
           <button id="btn-pr-save">保存</button>
           <button class="ghost" id="btn-pr-test">测试连接</button>
-          <span class="hint" id="pr-state"></span>
         </div>
+        <div class="hint" role="status" id="pr-state"></div>
       </div>
 
       <h4 class="sec" id="sec-ams">AMS 3H 耗材 <span class="hint" id="ams-live"></span></h4>
@@ -442,6 +442,6 @@
 </main>
 
 <div class="toast" id="toast"></div>
-<script type="module" src="app.js?v=0131"></script>
+<script type="module" src="app.js?v=0132"></script>
 </body>
 </html>

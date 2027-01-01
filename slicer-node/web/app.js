@@ -2064,23 +2064,23 @@ async function rebuildPreview() {
 
 let previewRequest = 0;
 let previewMode = null;
-function showJobPreview(job) {
+function showJobPreview(job, layer = "") {
   const lite = previewMode ?? (matchMedia("(max-width:780px)").matches ||
     /Android/i.test(navigator.userAgent) || job.summary?.preview?.bin_bytes > 24*1024*1024);
   $("#pv-mode").textContent = lite ? "切到 3D" : "逐层模式";
   $("#pv-mode").onclick = () => {
-    if (lite && job.summary?.preview?.bin_bytes > 24*1024*1024 &&
-        !confirm("3D 需要载入全部走线，可能占用大量内存。继续？")) return;
     previewMode = !lite;
-    showJobPreview(job);
+    showJobPreview(job, $("#pvframe").contentDocument?.documentElement.dataset.layer ?? layer);
   };
-  $("#pvframe").src = `/viewer/${lite ? "layers.html" : ""}?job=${job.id}&t=${Date.now()}`;
+  $("#pvframe").src = `/viewer/${lite ? "layers.html" : ""}?job=${job.id}&layer=${layer}&t=${Date.now()}`;
 }
 
 async function renderPreview(skipJobList) {
   const request = ++previewRequest;
-  $("#pv-mode").hidden = true;
-  $("#btn-topprint").disabled = true;
+  if (!skipJobList) {
+    $("#pv-mode").hidden = true;
+    $("#btn-topprint").disabled = true;
+  }
   clearTimeout(previewTimer);
   previewTimer = 0;
   if (!skipJobList) await loadRecentJobs();
@@ -2105,12 +2105,16 @@ async function renderPreview(skipJobList) {
     if (state.view !== "preview" || request !== previewRequest || state.job?.id !== id) return;
     state.job = job;
   } catch (err) {
+    if (request !== previewRequest || state.view !== "preview") return;
+    $("#btn-topprint").disabled = true;
     $("#pv-sum").textContent = err.message;
     $("#pvframe").src = "about:blank";
     return;
   }
   const s = state.job.summary || {};
-  $("#btn-topprint").disabled = state.job.status !== "done";
+  const sendButton = $("#btn-topprint");
+  const disabled = state.job.status !== "done";
+  if (sendButton.disabled !== disabled) sendButton.disabled = disabled;
   const project = state.job.overrides?.__project;
   $("#pv-sum").textContent = [
     project?.plate ? `盘 ${project.plate}` : "",
@@ -2129,7 +2133,7 @@ async function renderPreview(skipJobList) {
     buildBtn.textContent = state.job.preview_status === "pending" ? "预览生成中…" : "生成预览";
   }
   if (!ready) {
-    frame.src = "about:blank";
+    if (frame.getAttribute("src") !== "about:blank") frame.src = "about:blank";
     if (state.job.preview_status === "pending") {
       $("#pv-sum").textContent += " · 预览生成中…";
     } else if (s.preview_error) {
@@ -2159,7 +2163,8 @@ async function renderPreview(skipJobList) {
     openBtn._bound = true;
     openBtn.addEventListener("click", () => {
       const j = (state.job && state.job.id) || state.jobId;
-      if (j) window.open(`/viewer/?job=${j}&t=${Date.now()}`, "_blank");
+      const layer = $("#pvframe").contentDocument?.documentElement.dataset.layer ?? "";
+      if (j) window.open(`/viewer/?job=${j}&layer=${layer}&t=${Date.now()}`, "_blank");
     });
   }
   const g = $("#pv-gcode");
@@ -3647,13 +3652,26 @@ async function savePrinter() {
 }
 
 async function testPrinter() {
-  $("#pr-state").textContent = "连接中…";
+  const result = $("#pr-state");
+  const button = $("#btn-pr-test");
+  button.disabled = true;
+  result.textContent = "连接中…";
   try {
     const r = await api("/printer/test", { method: "POST" });
-    $("#pr-state").textContent =
-      `✓ ${r.state || "ok"} · 喷嘴 ${r.nozzle ?? "?"}℃ / 热床 ${r.bed ?? "?"}℃ · ${r.software || ""}`;
+    if (r.ok !== true) throw new Error(r.detail || r.message || "打印机没有确认连接");
+    const task = String(r.print_state || r.state || "");
+    const states = {
+      FAILED:"打印任务失败", FINISH:"打印已完成", RUNNING:"打印中",
+      IDLE:"空闲", PAUSE:"打印已暂停", PREPARE:"准备打印", SLICING:"切片中",
+    };
+    const status = states[task.toUpperCase()] || STATE_ZH[task.toLowerCase()] || task;
+    const details = [status, r.nozzle != null && `喷嘴 ${r.nozzle}℃`,
+      r.bed != null && `热床 ${r.bed}℃`, r.software].filter(Boolean).join(" · ");
+    result.replaceChildren(el("strong", "connected", "✓ 连接成功"), details);
   } catch (e) {
-    $("#pr-state").textContent = "✗ " + e.message;
+    result.replaceChildren(el("strong", "offline", "✗ 连接失败"), " · " + e.message);
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -4540,6 +4558,7 @@ function bind() {
     const id = e.target.value;
     previewMode = null;
     ++previewRequest;
+    clearTimeout(previewTimer);
     $("#pvframe").src = "about:blank";
     $("#btn-topprint").disabled = true;
     try {

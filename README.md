@@ -3,7 +3,7 @@
 > 在飞牛 NAS 上跑 OrcaSlicer CLI 做切片，整个 Cura/Orca 式的「选模型 → 摆盘 → 切片 → 层预览 → 发打印」
 > 工作流放在手机浏览器里。
 
-**当前版本：`slicer-node` v0.13.1**（`GET /health` 的 `version` 字段） · 最后更新 2027-01-01
+**当前版本：`slicer-node` v0.13.2**（`GET /health` 的 `version` 字段） · 最后更新 2027-01-01
 
 ---
 
@@ -92,7 +92,7 @@ orca-web-slicer/
 - **不需要 X / Xvfb**：Orca AppImage 的 CLI 在 headless 下原生可跑（实测，见 `docs/spike-results.md`）。
 - 以后想把切片挪到一台 x86 PC，只需把镜像按 amd64 重建，前端配置里换个地址。
 
-## 4. 功能清单（截至 0.13.1）
+## 4. 功能清单（截至 0.13.2）
 
 ### 4.1 切片内核
 | 能力 | 状态 | 说明 |
@@ -134,8 +134,8 @@ orca-web-slicer/
 ### 4.5 层预览（viewer）
 | 能力 | 状态 | 说明 |
 | --- | --- | --- |
-| gcode → 逐层线段二进制 | ✅ | 格式 v5，每段 20 B（位置16 + 类型1 + 截面1 + 属性下标2） |
-| 逐层按需加载 / Range / gzip / 抽层概览 | ✅ | 全模型概览 8.33 MB → 0.38 MB |
+| gcode → 逐层线段二进制 | ✅ | 流式 v6 每段 20 B，带运动学的 v7 每段 24 B |
+| 逐层按需加载 / Range / gzip / 抽层概览 | ✅ | Android 3D 每页最多 32,768 段，先显示概览，按页补齐走线 |
 | 走线类型着色 + 图例过滤 | ✅ | 与 Orca 的 ExtrusionRole 对齐，含悬垂墙/底面/内部桥接/支撑界面/缝隙填充等 |
 | 多种附加着色依据 | ✅ | 挤出机 AMS 实际色 / 速度 / 风扇 / 喷嘴温度 / 加速度 / 抖动 / 真实速度 / 真实加速度 / 颜色效果合成（属性去重表，切依据 <1 ms） |
 | 真实速度/加速度 | ✅ | Klipper lookahead 回放（拐角掉速、长直段冲满），逐段 uint16（v7） |
@@ -179,7 +179,7 @@ orca-web-slicer/
 
 用法、配置文件字段和局域网限制见 [docs/h3c-bambu.md](docs/h3c-bambu.md)。
 
-### 4.9 直接 3MF 项目 / 颜色效果（0.13.1）
+### 4.9 直接 3MF 项目 / 颜色效果（0.13.2）
 | 能力 | 状态 | 说明 |
 | --- | --- | --- |
 | [MakerWorld 手机流程](docs/makerworld.md) | 待 H3C 实机验证 | 原盘图、兼容工艺、分区配色、逐层走线、发送前核对 |
@@ -193,7 +193,7 @@ orca-web-slicer/
 
 ```bash
 # 生产实例
-容器   orcaweb3d    镜像 orca-slicer-node:0.13.1  端口 8039→8000
+容器   orcaweb3d    镜像 orca-slicer-node:0.13.2  端口 8039→8000
        restart: unless-stopped，NAS 重启会自动拉起
 数据   ./slicer-node/data06 → /data（任务/gcode/用户 profile）
 模型   /models 可选：把本机模型库只读挂进来（compose 里已写死一个示例路径，按需改）
@@ -206,7 +206,7 @@ H3C   ../../orca-h3c/squashfs-root → /opt/orca-h3c（2.6.0-dev；没有它只�
 ```bash
 cd slicer-node
 make appimage            # 下 OrcaSlicer 2.4.2 AppImage 到 vendor/
-make build               # docker build → orca-slicer-node:0.13.1
+make build               # docker build → orca-slicer-node:0.13.2
 docker compose up -d     # http://<host>:8039/
 ```
 

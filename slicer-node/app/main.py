@@ -46,7 +46,7 @@ manager = JobManager(settings)
 schema = Schema(Path(__file__).parent / "schema" / "params.json")
 ledger = spools_mod.Ledger(Path(settings.data_dir) / "spools.json")
 VERSION = {"orca": None}
-APP_VERSION = "0.13.1"   # 与 FastAPI 的 version、/health 的 version 保持一致
+APP_VERSION = "0.13.2"   # 与 FastAPI 的 version、/health 的 version 保持一致
 _preview_cache: dict[str, dict] = {}
 
 
@@ -1309,6 +1309,10 @@ async def job_preview(job_id: str, request: Request):
         raise HTTPException(404, "没有这个任务")
     index = dict(_preview_index(job_id))
     index["tool_colors"] = _job_tool_colors(job)
+    if not job.preview_bin or not Path(job.preview_bin).is_file():
+        raise HTTPException(409, "走线文件不存在，请重新生成预览")
+    index["paging"] = {"size": PREVIEW_PAGE, "run": PREVIEW_RUN,
+                       "revision": str(Path(job.preview_bin).stat().st_mtime_ns)}
     index["effect"] = _job_effect(job)
     body = json.dumps(index, ensure_ascii=False, separators=(",", ":")).encode()
     headers = {"Vary": "Accept-Encoding", "Cache-Control": "public, max-age=3600"}
@@ -1316,6 +1320,67 @@ async def job_preview(job_id: str, request: Request):
         body = gzip.compress(body, 6)
         headers["Content-Encoding"] = "gzip"
     return Response(content=body, media_type="application/json", headers=headers)
+
+
+# Fixed-size pages keep geometry allocations independent of the G-code size.
+PREVIEW_PAGE = 32768
+PREVIEW_RUN = 64
+
+
+def _page_records(src, index, start, count):
+    version = int(index.get("version") or 0)
+    if version >= 6:
+        stride = 24 if version >= 7 else 20
+        src.seek(start * stride)
+        return src.read(count * stride)
+    # Legacy layers store coordinates, types, area and attribute indices separately.
+    # Only read the requested slices, even for a very dense single layer.
+    stride = 20 if version >= 5 else (18 if version >= 4 else 17)
+    parts = bytearray()
+    for layer in index["layers"]:
+        base = layer["offset"]
+        n = layer["count"]
+        first = base // stride
+        lo, hi = max(start-first, 0), min(start+count-first, n)
+        if lo >= hi:
+            continue
+        size = hi-lo
+
+        def column(offset, width):
+            src.seek(base + offset*n + width*lo)
+            return src.read(width*size)
+
+        parts.extend(_pack_interleaved(column(0, 16), column(16, 1),
+                                      column(17, 1) if version >= 4 else bytes(size),
+                                      column(18, 2) if version >= 5 else bytes(2*size), size))
+        if first + hi >= start + count:
+            break
+    return bytes(parts)
+
+
+@app.get("/jobs/{job_id}/preview/page")
+def preview_page(job_id: str, number: int, revision: str):
+    job = manager.get(job_id)
+    if not job or not job.preview_bin or not Path(job.preview_bin).is_file():
+        raise HTTPException(404, "没有可用的预览")
+    index = _preview_index(job_id)
+    total = index["segment_count"]
+    if number < -1 or number * PREVIEW_PAGE >= total or (number == -1 and total <= PREVIEW_PAGE):
+        raise HTTPException(416, "预览页超出范围")
+    path = Path(job.preview_bin)
+    if job.preview_status != "ready" or revision != str(path.stat().st_mtime_ns):
+        raise HTTPException(409, "预览已更新，请重新加载")
+    with path.open("rb") as src:
+        if number == -1:
+            # Temporary drag view. Full-detail pages replace it when motion stops.
+            runs = PREVIEW_PAGE // PREVIEW_RUN
+            data = b"".join(_page_records(src, index, i * (total-PREVIEW_RUN) // (runs-1),
+                                          PREVIEW_RUN) for i in range(runs))
+        else:
+            start = number * PREVIEW_PAGE
+            data = _page_records(src, index, start, min(total-start, PREVIEW_PAGE))
+    return Response(data, media_type="application/octet-stream",
+                    headers={"Cache-Control": "private, max-age=86400"})
 
 
 @app.get("/jobs/{job_id}/preview/bin")
@@ -1491,7 +1556,7 @@ async def printer_put(payload: dict = Body(...)) -> dict[str, Any]:
 async def printer_test() -> dict[str, Any]:
     cfg = load_printer()
     try:
-        return bambu.ping(cfg) if _is_bambu(cfg) else printer_mod.ping(cfg)
+        return await asyncio.to_thread(bambu.ping if _is_bambu(cfg) else printer_mod.ping, cfg)
     except printer_mod.PrinterError as e:
         raise HTTPException(502, str(e)) from e
 
